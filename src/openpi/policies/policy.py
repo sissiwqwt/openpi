@@ -59,13 +59,21 @@ class Policy(BasePolicy):
             self._model = self._model.to(pytorch_device)
             self._model.eval()
             self._sample_actions = model.sample_actions
+            if hasattr(model, "sample_actions_rtc"):
+                self._sample_actions_rtc = model.sample_actions_rtc
+            else:
+                self._sample_actions_rtc = None
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
+            if hasattr(model, "sample_actions_rtc"):
+                self._sample_actions_rtc = nnx_utils.module_jit(model.sample_actions_rtc)
+            else:
+                self._sample_actions_rtc = None
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(self, obs: dict, *, noise: np.ndarray | None = None, prefix_actions: np.ndarray | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -78,7 +86,7 @@ class Policy(BasePolicy):
             inputs = jax.tree.map(lambda x: torch.from_numpy(np.array(x)).to(self._pytorch_device)[None, ...], inputs)
             sample_rng_or_pytorch_device = self._pytorch_device
 
-        # Prepare kwargs for sample_actions
+        # Prepare kwargs for sample_actions or sample_actions_rtc
         sample_kwargs = dict(self._sample_kwargs)
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
@@ -88,12 +96,46 @@ class Policy(BasePolicy):
             sample_kwargs["noise"] = noise
 
         observation = _model.Observation.from_dict(inputs)
+        
+        # Determine which method to use based on prefix_actions and rtc_config
+        use_rtc = prefix_actions is not None and rtc_config is not None
+        
+        if use_rtc:
+            if self._sample_actions_rtc is None:
+                raise ValueError("Model does not support sample_actions_rtc")
+            
+            # Convert prefix_actions to appropriate format
+            if self._is_pytorch_model:
+                prefix_actions_tensor = torch.from_numpy(np.array(prefix_actions)).to(self._pytorch_device)
+            else:
+                prefix_actions_tensor = jnp.asarray(prefix_actions)
+            
+            # Extract RTC parameters from rtc_config
+            inference_delay = rtc_config.get("inference_delay")
+            prefix_attention_horizon = rtc_config.get("prefix_attention_horizon")
+            max_guidance_weight = rtc_config.get("max_guidance_weight")
+            
+            if inference_delay is None or prefix_attention_horizon is None or max_guidance_weight is None:
+                raise ValueError("rtc_config must contain 'inference_delay', 'prefix_attention_horizon', and 'max_guidance_weight'")
+            
+            # Add RTC-specific parameters to sample_kwargs
+            sample_kwargs["prefix_actions"] = prefix_actions_tensor
+            sample_kwargs["inference_delay"] = inference_delay
+            sample_kwargs["prefix_attention_horizon"] = prefix_attention_horizon
+            sample_kwargs["max_guidance_weight"] = max_guidance_weight
+            
+            sample_method = self._sample_actions_rtc
+        else:
+            sample_method = self._sample_actions
+        
         start_time = time.monotonic()
         outputs = {
             "state": inputs["state"],
-            # "prev_state": inputs["prev_state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
+            "actions": sample_method(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
+        # Include prev_state if it exists in inputs
+        if "prev_state" in inputs:
+            outputs["prev_state"] = inputs["prev_state"]
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
