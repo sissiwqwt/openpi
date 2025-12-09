@@ -135,9 +135,12 @@ class Policy(BasePolicy):
             outputs = {
                 "state": inputs["state"],
                 "actions": actions_rtc,  # Use RTC actions as the main output
-                "actions_rtc": actions_rtc,
-                "actions_standard": actions,  # Standard actions for comparison (also accessible as "actions" in comparison)
             }
+            outputs1 = {
+                "state": inputs["state"],
+                "actions": actions,
+            }
+
         else:
             sample_method = self._sample_actions
             start_time = time.monotonic()
@@ -163,11 +166,12 @@ class Policy(BasePolicy):
         
         # Plot comparison if use_rtc is True
         if use_rtc:
+            outputs1 = self._output_transform(outputs1)
             # Use actions_standard for comparison plot (the standard method output)
             self._plot_three_trajectory_comparison(
                 prefix_actions=prefix_actions,
-                actions_rtc=outputs.get("actions_rtc"),
-                actions=outputs.get("actions_standard"),
+                actions_rtc=outputs.get("actions"),
+                actions=outputs1.get("actions"),
             )
         
         return outputs
