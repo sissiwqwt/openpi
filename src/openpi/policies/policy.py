@@ -2,12 +2,13 @@ from collections.abc import Sequence
 import logging
 import pathlib
 import time
-from typing import Any, TypeAlias
+from typing import Any, Optional, TypeAlias
 
 import flax
 import flax.traverse_util
 import jax
 import jax.numpy as jnp
+import matplotlib.pyplot as plt
 import numpy as np
 from openpi_client import base_policy as _base_policy
 import torch
@@ -119,24 +120,37 @@ class Policy(BasePolicy):
                 raise ValueError("rtc_config must contain 'inference_delay', 'prefix_attention_horizon', and 'max_guidance_weight'")
             
             # Add RTC-specific parameters to sample_kwargs
-            sample_kwargs["prefix_actions"] = prefix_actions_tensor
-            sample_kwargs["inference_delay"] = inference_delay
-            sample_kwargs["prefix_attention_horizon"] = prefix_attention_horizon
-            sample_kwargs["max_guidance_weight"] = max_guidance_weight
+            sample_kwargs_rtc = dict(sample_kwargs)
+            sample_kwargs_rtc["prefix_actions"] = prefix_actions_tensor
+            sample_kwargs_rtc["inference_delay"] = inference_delay
+            sample_kwargs_rtc["prefix_attention_horizon"] = prefix_attention_horizon
+            sample_kwargs_rtc["max_guidance_weight"] = max_guidance_weight
             
-            sample_method = self._sample_actions_rtc
+            # Call both methods for comparison
+            start_time = time.monotonic()
+            actions_rtc = self._sample_actions_rtc(sample_rng_or_pytorch_device, observation, **sample_kwargs_rtc)
+            actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
+            model_time = time.monotonic() - start_time
+            
+            outputs = {
+                "state": inputs["state"],
+                "actions": actions_rtc,  # Use RTC actions as the main output
+                "actions_rtc": actions_rtc,
+                "actions_standard": actions,  # Standard actions for comparison (also accessible as "actions" in comparison)
+            }
         else:
             sample_method = self._sample_actions
+            start_time = time.monotonic()
+            outputs = {
+                "state": inputs["state"],
+                "actions": sample_method(sample_rng_or_pytorch_device, observation, **sample_kwargs),
+            }
+            model_time = time.monotonic() - start_time
         
-        start_time = time.monotonic()
-        outputs = {
-            "state": inputs["state"],
-            "actions": sample_method(sample_rng_or_pytorch_device, observation, **sample_kwargs),
-        }
         # Include prev_state if it exists in inputs
         if "prev_state" in inputs:
             outputs["prev_state"] = inputs["prev_state"]
-        model_time = time.monotonic() - start_time
+        
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
@@ -146,7 +160,133 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        
+        # Plot comparison if use_rtc is True
+        if use_rtc:
+            # Use actions_standard for comparison plot (the standard method output)
+            self._plot_three_trajectory_comparison(
+                prefix_actions=prefix_actions,
+                actions_rtc=outputs.get("actions_rtc"),
+                actions=outputs.get("actions_standard"),
+            )
+        
         return outputs
+
+    def _plot_three_trajectory_comparison(
+        self,
+        prefix_actions: np.ndarray,
+        actions_rtc: np.ndarray,
+        actions: np.ndarray,
+        save_path: Optional[str] = None,
+    ) -> None:
+        """Plot comparison between prefix_actions, actions_rtc, and actions.
+        
+        Args:
+            prefix_actions: The prefix action sequence.
+            actions_rtc: The RTC predicted action sequence.
+            actions: The standard predicted action sequence.
+            save_path: Optional path to save the plot. If None, displays the plot.
+        """
+        # Handle different shapes
+        def normalize_actions(act):
+            if act.ndim == 3:  # (batch, horizon, action_dim)
+                act = act.reshape(-1, act.shape[-1])
+            elif act.ndim == 2:  # (horizon, action_dim)
+                pass
+            return act
+        
+        prefix_actions = normalize_actions(prefix_actions)
+        actions_rtc = normalize_actions(actions_rtc)
+        actions = normalize_actions(actions)
+        
+        # Determine the actual action dimension (flexiv uses 14 DOF)
+        actual_action_dim = 14
+        
+        # Truncate to actual dimension if padded
+        if prefix_actions.shape[-1] > actual_action_dim:
+            prefix_actions = prefix_actions[:, :actual_action_dim]
+        if actions_rtc.shape[-1] > actual_action_dim:
+            actions_rtc = actions_rtc[:, :actual_action_dim]
+        if actions.shape[-1] > actual_action_dim:
+            actions = actions[:, :actual_action_dim]
+        
+        # Find minimum length and dimension
+        min_len = min(len(prefix_actions), len(actions_rtc), len(actions))
+        min_action_dim = min(
+            prefix_actions.shape[-1],
+            actions_rtc.shape[-1],
+            actions.shape[-1],
+            50, 
+        )
+        
+        # Truncate to same length and dimension
+        prefix_actions_to_compare = prefix_actions[:min_len, :min_action_dim]
+        actions_rtc_to_compare = actions_rtc[:min_len, :min_action_dim]
+        actions_to_compare = actions[:min_len, :min_action_dim]
+        
+        # Convert to numpy arrays if they're tensors
+        def to_numpy(arr):
+            if hasattr(arr, 'detach'):  # PyTorch tensor
+                return arr.detach().cpu().numpy()
+            elif hasattr(arr, 'device'):  # JAX array
+                return np.array(arr)
+            else:
+                return np.array(arr)
+        
+        prefix_actions_to_compare = to_numpy(prefix_actions_to_compare)
+        actions_rtc_to_compare = to_numpy(actions_rtc_to_compare)
+        actions_to_compare = to_numpy(actions_to_compare)
+        
+        # Create subplots for each action dimension
+        fig, axes = plt.subplots(4, 4, figsize=(16, 12))
+        axes = axes.flatten()
+        
+        for i in range(min(min_action_dim, len(axes))):
+            ax = axes[i]
+            
+            # Plot three trajectories
+            ax.plot(
+                prefix_actions_to_compare[:, i],
+                label='Prefix Actions',
+                linewidth=2,
+                alpha=0.8,
+                color='blue',
+            )
+            ax.plot(
+                actions_rtc_to_compare[:, i],
+                label='Actions RTC',
+                linewidth=2,
+                alpha=0.8,
+                color='red',
+                linestyle='--',
+            )
+            ax.plot(
+                actions_to_compare[:, i],
+                label='Actions',
+                linewidth=2,
+                alpha=0.8,
+                color='green',
+                linestyle=':',
+            )
+            
+            ax.set_ylabel(f'Joint {i}')
+            ax.legend(fontsize=8)
+            ax.grid(True, alpha=0.3)
+        
+        # Hide unused subplots
+        for i in range(14, len(axes)):
+            axes[i].set_visible(False)
+        
+        axes[-4].set_xlabel('Time Step')
+        plt.suptitle('Trajectory Comparison: Prefix Actions vs Actions RTC vs Actions', fontsize=14, fontweight='bold')
+        plt.tight_layout()
+        
+        if save_path:
+            plt.savefig(save_path, dpi=300, bbox_inches='tight')
+            logging.info(f"Saved trajectory comparison to {save_path}")
+        else:
+            plt.show()
+        plt.close()
 
     @property
     def metadata(self) -> dict[str, Any]:
