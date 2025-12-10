@@ -185,6 +185,10 @@ class Policy(BasePolicy):
                 "state": inputs["state"],
                 "actions": actions,
             }
+            outputs2 = {
+                "state": inputs["state"],
+                "actions": prefix_actions,
+            }
 
         else:
             sample_method = self._sample_actions
@@ -205,7 +209,7 @@ class Policy(BasePolicy):
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
         # Save actions before output transform for next iteration's prefix_actions
-        if "actions" in outputs:
+        if "actions" in outputs :
             actions_to_save = outputs["actions"]
             # Ensure 2D shape (action_horizon, action_dim)
             if actions_to_save.ndim == 1:
@@ -218,12 +222,12 @@ class Policy(BasePolicy):
         }
         
         # Plot comparison if use_rtc is True
-        if use_rtc and prefix_actions is not None:
+        if use_rtc and prefix_actions is not None and time_base is not 0:
             outputs1 = self._output_transform(outputs1)
-            prefix_actions = self._output_transform(prefix_actions)
+            outputs2 = self._output_transform(outputs2)
             # Use actions_standard for comparison plot (the standard method output)
             self._plot_three_trajectory_comparison(
-                prefix_actions=prefix_actions,
+                prefix_actions=outputs2.get("actions"),
                 actions_rtc=outputs.get("actions"),
                 actions=outputs1.get("actions"),
             )
