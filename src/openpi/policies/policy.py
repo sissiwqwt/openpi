@@ -72,9 +72,45 @@ class Policy(BasePolicy):
                 self._sample_actions_rtc = nnx_utils.module_jit(model.sample_actions_rtc)
             else:
                 self._sample_actions_rtc = None
+        
+        # Store previous actions for prefix_actions functionality
+        self._prev_actions: Optional[np.ndarray] = None
+
+    def _shift_prefix_actions(self, action_chunk: np.ndarray, time_base: int) -> np.ndarray:
+        """
+        Shift prefix actions similar to rlbench_eval_client._shift_prefix_actions.
+        This function extracts the remainder of actions starting from time_base
+        and pads with zeros to maintain original length.
+        
+        Args:
+            action_chunk: Action chunk with shape (action_horizon, action_dim)
+            time_base: Index in the original chunk that corresponds to current state (max(k_robot_orig, k_gripper_orig))
+        
+        Returns:
+            Shifted action chunk with same shape as input
+        """
+        if action_chunk.ndim != 2:
+            raise ValueError(f"Expected action chunk with 2 dims, got shape {action_chunk.shape}")
+        
+        if time_base < 0:
+            time_base = 0
+        if time_base >= action_chunk.shape[0]:
+            raise ValueError(
+                f"time_base ({time_base}) must be less than action chunk length ({action_chunk.shape[0]})"
+            )
+        
+        # Extract remainder starting from time_base
+        remainder = action_chunk[time_base:]
+        # Pad zeros on the right side to maintain the original length
+        pad_length = action_chunk.shape[0] - remainder.shape[0]
+        if pad_length > 0:
+            pad = np.zeros((pad_length, action_chunk.shape[1]), dtype=action_chunk.dtype)
+            return np.concatenate([remainder, pad], axis=0)
+        else:
+            return remainder
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None, prefix_actions: np.ndarray | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
+    def infer(self, obs: dict, *, noise: np.ndarray | None = None, time_base: int | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -98,8 +134,17 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         
-        # Determine which method to use based on prefix_actions and rtc_config
-        use_rtc = prefix_actions is not None and rtc_config is not None
+        # Determine which method to use based on time_base and rtc_config
+        use_rtc = time_base is not None and rtc_config is not None
+        
+        # Prepare prefix_actions if time_base is provided and we have previous actions
+        prefix_actions: Optional[np.ndarray] = None
+        if use_rtc and self._prev_actions is not None:
+            try:
+                prefix_actions = self._shift_prefix_actions(self._prev_actions, time_base)
+            except Exception as e:
+                logging.warning(f"Failed to shift prefix actions: {e}, proceeding without prefix_actions")
+                use_rtc = False
         
         if use_rtc:
             if self._sample_actions_rtc is None:
@@ -159,14 +204,23 @@ class Policy(BasePolicy):
         else:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
+        # Save actions before output transform for next iteration's prefix_actions
+        if "actions" in outputs:
+            actions_to_save = outputs["actions"]
+            # Ensure 2D shape (action_horizon, action_dim)
+            if actions_to_save.ndim == 1:
+                actions_to_save = actions_to_save[np.newaxis, :]
+            self._prev_actions = actions_to_save.copy()
+
         outputs = self._output_transform(outputs)
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
         
         # Plot comparison if use_rtc is True
-        if use_rtc:
+        if use_rtc and prefix_actions is not None:
             outputs1 = self._output_transform(outputs1)
+            prefix_actions = self._output_transform(prefix_actions)
             # Use actions_standard for comparison plot (the standard method output)
             self._plot_three_trajectory_comparison(
                 prefix_actions=prefix_actions,
