@@ -19,6 +19,7 @@ from matplotlib.animation import FuncAnimation
 from mpl_toolkits.mplot3d import Axes3D
 import seaborn as sns
 from PIL import Image
+from utils.logger_config import logger
 
 # OpenPI imports
 from openpi.training import config as _config
@@ -47,8 +48,15 @@ class FlexivTrajectoryVisualizer:
         
         # Load configuration and policy
         self.config = _config.get_config(config_name)
-        print(f"Loading policy from {checkpoint_path}")
+        logger.info(f"Loading policy from {checkpoint_path}")
         self.policy = _policy_config.create_trained_policy(self.config, checkpoint_path)
+        self.prev_action: Optional[np.ndarray] = None
+        self.rtc_time_base: int = 50
+        self.rtc_config: Dict[str, float | int] = {
+            "inference_delay": 16,
+            "prefix_attention_horizon": 5,
+            "max_guidance_weight": 10.0
+        }
         
         # Setup plotting style
         plt.style.use('seaborn-v0_8')
@@ -216,7 +224,7 @@ class FlexivTrajectoryVisualizer:
             
         return samples
     
-    def run_inference_on_sample(self, sample: Dict) -> Dict:
+    def run_inference_on_sample(self, sample: Dict[str, Any]) -> Dict[str, Any]:
         """Run inference on a single sample."""
         # Create input for inference
         obs_input = {
@@ -230,32 +238,114 @@ class FlexivTrajectoryVisualizer:
         if 'prev_state' in sample and sample['prev_state'] is not None:
             obs_input["observation/prev_state"] = sample['prev_state']
         
-        print(f"Running inference on sample {sample['sample_id']}...")
+        logger.info(f"Running inference on sample {sample['sample_id']}...")
         
         try:
-            result = self.policy.infer(obs_input)
-            predicted_actions = result["actions"]
-            inference_time = result.get('policy_timing', {}).get('infer_ms', 0)
+            previous_action_block = self.prev_action
+            base_result = self.policy.infer(obs_input)
+            predicted_actions = base_result["actions"]
+            inference_time = base_result.get('policy_timing', {}).get('infer_ms', 0)
+            rtc_actions: Optional[Any] = None
+            trimmed_prev_action: Optional[Any] = previous_action_block
+
+            if previous_action_block is None:
+                trimmed_prev_action = predicted_actions[50:] if predicted_actions.shape[0] > 50 else predicted_actions[0:0]
+                self.prev_action = trimmed_prev_action
+            else:
+                rtc_result = self.policy.infer(
+                    obs_input,
+                    time_base=self.rtc_time_base,
+                    rtc_config=self.rtc_config
+                )
+                rtc_actions = rtc_result["actions"]
+                trimmed_prev_action = previous_action_block
+                trimmed_rtc_action = rtc_actions[50:] if rtc_actions.shape[0] > 50 else rtc_actions[0:0]
+                self.prev_action = trimmed_rtc_action
             
             return {
                 'predicted_actions': predicted_actions,
+                'rtc_actions': rtc_actions,
+                'prev_action': trimmed_prev_action,
                 'inference_time': inference_time,
                 'success': True
             }
             
         except Exception as e:
-            print(f"Inference failed on sample {sample['sample_id']}: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.error(f"Inference failed on sample {sample['sample_id']}: {e}")
             
             # Use zeros as fallback
             fallback_actions = np.zeros((self.config.model.action_horizon, 14))
             return {
                 'predicted_actions': fallback_actions,
+                'rtc_actions': None,
+                'prev_action': self.prev_action,
                 'inference_time': 0,
                 'success': False,
                 'error': str(e)
             }
+
+    def plot_action_block_comparison(
+        self,
+        prev_action: Optional[Any],
+        predicted_actions: Any,
+        rtc_actions: Optional[Any],
+        inference_delay: int,
+        save_path: Optional[str] = None
+    ) -> None:
+        """Plot comparison between previous actions, current predicted actions, and RTC actions."""
+        if rtc_actions is None or prev_action is None:
+            logger.info("RTC actions or previous actions not available; skipping action block comparison plot.")
+            return
+
+        actual_action_dim = 14
+
+        def _to_numpy(actions: Any) -> np.ndarray:
+            if hasattr(actions, 'detach'):
+                return actions.detach().cpu().numpy()
+            if hasattr(actions, 'device'):
+                return np.array(actions)
+            return np.array(actions)
+
+        prev_np = _to_numpy(prev_action)
+        pred_np = _to_numpy(predicted_actions)
+        rtc_np = _to_numpy(rtc_actions)
+
+        if prev_np.shape[-1] > actual_action_dim:
+            prev_np = prev_np[:, :actual_action_dim]
+        if pred_np.shape[-1] > actual_action_dim:
+            pred_np = pred_np[:, :actual_action_dim]
+        if rtc_np.shape[-1] > actual_action_dim:
+            rtc_np = rtc_np[:, :actual_action_dim]
+
+        max_len = max(len(prev_np), len(pred_np), len(rtc_np), inference_delay)
+        fig, axes = plt.subplots(4, 4, figsize=(16, 12))
+        axes = axes.flatten()
+
+        for i in range(min(actual_action_dim, len(axes))):
+            ax = axes[i]
+            if len(prev_np) > 0:
+                ax.plot(range(len(prev_np)), prev_np[:, i], label='Prev Action', linewidth=2, alpha=0.8, color='green')
+            ax.plot(range(len(pred_np)), pred_np[:, i], label='Predicted', linewidth=2, alpha=0.8, color='red', linestyle='--')
+            ax.plot(range(len(rtc_np)), rtc_np[:, i], label='RTC', linewidth=2, alpha=0.8, color='purple')
+            ax.axvline(inference_delay, color='black', linestyle=':', linewidth=1.5, alpha=0.7, label='Inference Delay' if i == 0 else None)
+            ax.set_xlim(0, max_len)
+            ax.set_ylabel(f'Joint {i}')
+            ax.legend(fontsize=8)
+            ax.grid(True, alpha=0.3)
+
+        for i in range(actual_action_dim, len(axes)):
+            axes[i].set_visible(False)
+
+        axes[-4].set_xlabel('Time Step')
+        plt.suptitle('Action Block Comparison', fontsize=14, fontweight='bold')
+        plt.tight_layout()
+
+        if save_path:
+            plt.savefig(save_path, dpi=300, bbox_inches='tight')
+            logger.info(f"Saved action block comparison to {save_path}")
+        else:
+            plt.show()
+        plt.close()
     
     def plot_trajectory_comparison(self, sample: Dict, inference_result: Dict, 
                                  save_path: Optional[str] = None) -> None:
@@ -681,7 +771,7 @@ class FlexivTrajectoryVisualizer:
         all_metrics = []
         
         for sample in samples:
-            print(f"\nProcessing sample {sample['sample_id']}...")
+            logger.info(f"\nProcessing sample {sample['sample_id']}...")
             
             # Run inference
             inference_result = self.run_inference_on_sample(sample)
@@ -704,6 +794,15 @@ class FlexivTrajectoryVisualizer:
                 sample, inference_result, timestep=0,
                 save_path=sample_dir / "action_horizon_t0.png"
             )
+            
+            if inference_result.get('rtc_actions') is not None and inference_result.get('prev_action') is not None:
+                self.plot_action_block_comparison(
+                    prev_action=inference_result['prev_action'],
+                    predicted_actions=inference_result['predicted_actions'],
+                    rtc_actions=inference_result['rtc_actions'],
+                    inference_delay=int(self.rtc_config["inference_delay"]),
+                    save_path=sample_dir / "action_block_comparison.png"
+                )
             
             self.plot_images_sequence(
                 sample,
