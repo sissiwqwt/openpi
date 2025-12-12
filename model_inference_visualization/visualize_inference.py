@@ -50,7 +50,7 @@ class FlexivTrajectoryVisualizer:
         print(f"Loading policy from {checkpoint_path}")
         self.policy = _policy_config.create_trained_policy(self.config, checkpoint_path)
         self.prev_action: Optional[np.ndarray] = None
-        self.rtc_time_base: int = 50
+        self.rtc_time_base: int = 31
         self.rtc_config: Dict[str, float | int] = {
             "inference_delay": 16,
             "prefix_attention_horizon": 5,
@@ -248,8 +248,10 @@ class FlexivTrajectoryVisualizer:
             trimmed_prev_action: Optional[Any] = previous_action_block
 
             if previous_action_block is None:
-                trimmed_prev_action = predicted_actions[50:] if predicted_actions.shape[0] > 50 else predicted_actions[0:0]
-                self.prev_action = trimmed_prev_action
+                # First inference: no previous action, store model output directly
+                self.prev_action = predicted_actions
+                # For first inference, return empty prev_action since there's no previous action
+                trimmed_prev_action = None
             else:
                 rtc_result = self.policy.infer(
                     obs_input,
@@ -257,9 +259,12 @@ class FlexivTrajectoryVisualizer:
                     rtc_config=self.rtc_config
                 )
                 rtc_actions = rtc_result["actions"]
-                trimmed_prev_action = previous_action_block
-                trimmed_rtc_action = rtc_actions[50:] if rtc_actions.shape[0] > 50 else rtc_actions[0:0]
-                self.prev_action = trimmed_rtc_action
+                # Process prev_action: convert to relative actions from time_base and trim
+                base_action = previous_action_block[self.rtc_time_base]
+                action_chunk_relative = previous_action_block - base_action
+                trimmed_prev_action = action_chunk_relative[self.rtc_time_base:] if action_chunk_relative.shape[0] > self.rtc_time_base else action_chunk_relative[0:0]
+                # Store new model output directly
+                self.prev_action = rtc_actions
             
             return {
                 'predicted_actions': predicted_actions,

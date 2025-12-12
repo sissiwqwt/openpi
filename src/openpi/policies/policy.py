@@ -79,7 +79,8 @@ class Policy(BasePolicy):
     def _shift_prefix_actions(self, action_chunk: np.ndarray, time_base: int) -> np.ndarray:
         """
         Shift prefix actions similar to rlbench_eval_client._shift_prefix_actions.
-        This function extracts the remainder of actions starting from time_base
+        This function converts all actions to relative increments from time_base,
+        extracts the remainder of actions starting from time_base,
         and pads with zeros to maintain original length.
         
         Args:
@@ -87,7 +88,7 @@ class Policy(BasePolicy):
             time_base: Index in the original chunk that corresponds to current state (max(k_robot_orig, k_gripper_orig))
         
         Returns:
-            Shifted action chunk with same shape as input
+            Shifted action chunk with same shape as input, where all actions are relative increments from time_base
         """
         if action_chunk.ndim != 2:
             raise ValueError(f"Expected action chunk with 2 dims, got shape {action_chunk.shape}")
@@ -99,8 +100,12 @@ class Policy(BasePolicy):
                 f"time_base ({time_base}) must be less than action chunk length ({action_chunk.shape[0]})"
             )
         
+        # Convert all actions to relative increments from time_base
+        base_action = action_chunk[time_base]
+        action_chunk_relative = action_chunk - base_action
+        
         # Extract remainder starting from time_base
-        remainder = action_chunk[time_base:]
+        remainder = action_chunk_relative[time_base:]
         # Pad zeros on the right side to maintain the original length
         pad_length = action_chunk.shape[0] - remainder.shape[0]
         if pad_length > 0:
