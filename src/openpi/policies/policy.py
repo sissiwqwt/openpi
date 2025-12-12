@@ -222,15 +222,15 @@ class Policy(BasePolicy):
         }
         
         # Plot comparison if use_rtc is True
-        if use_rtc and prefix_actions is not None and time_base is not 0:
-            outputs1 = self._output_transform(outputs1)
-            outputs2 = self._output_transform(outputs2)
-            # Use actions_standard for comparison plot (the standard method output)
-            self._plot_three_trajectory_comparison(
-                prefix_actions=outputs2.get("actions"),
-                actions_rtc=outputs.get("actions"),
-                actions=outputs1.get("actions"),
-            )
+        # if use_rtc and prefix_actions is not None and time_base is not 0:
+        #     outputs1 = self._output_transform(outputs1)
+        #     outputs2 = self._output_transform(outputs2)
+        #     # Use actions_standard for comparison plot (the standard method output)
+        #     self._plot_three_trajectory_comparison(
+        #         prefix_actions=outputs2.get("actions"),
+        #         actions_rtc=outputs.get("actions"),
+        #         actions=outputs1.get("actions"),
+        #     )
         
         return outputs
 

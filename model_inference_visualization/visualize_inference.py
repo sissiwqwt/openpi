@@ -19,7 +19,6 @@ from matplotlib.animation import FuncAnimation
 from mpl_toolkits.mplot3d import Axes3D
 import seaborn as sns
 from PIL import Image
-from utils.logger_config import logger
 
 # OpenPI imports
 from openpi.training import config as _config
@@ -48,7 +47,7 @@ class FlexivTrajectoryVisualizer:
         
         # Load configuration and policy
         self.config = _config.get_config(config_name)
-        logger.info(f"Loading policy from {checkpoint_path}")
+        print(f"Loading policy from {checkpoint_path}")
         self.policy = _policy_config.create_trained_policy(self.config, checkpoint_path)
         self.prev_action: Optional[np.ndarray] = None
         self.rtc_time_base: int = 50
@@ -96,7 +95,7 @@ class FlexivTrajectoryVisualizer:
             
             # Create dataset with specific episode
             dataset = LeRobotDataset(
-                repo_id, 
+                repo_id="/mnt/data/used_dataset/sort_tubes_1127", 
                 delta_timestamps=delta_timestamps,
                 episodes=[episode_id]
             )
@@ -238,7 +237,7 @@ class FlexivTrajectoryVisualizer:
         if 'prev_state' in sample and sample['prev_state'] is not None:
             obs_input["observation/prev_state"] = sample['prev_state']
         
-        logger.info(f"Running inference on sample {sample['sample_id']}...")
+        print(f"Running inference on sample {sample['sample_id']}...")
         
         try:
             previous_action_block = self.prev_action
@@ -271,7 +270,7 @@ class FlexivTrajectoryVisualizer:
             }
             
         except Exception as e:
-            logger.error(f"Inference failed on sample {sample['sample_id']}: {e}")
+            print(f"[ERROR] Inference failed on sample {sample['sample_id']}: {e}")
             
             # Use zeros as fallback
             fallback_actions = np.zeros((self.config.model.action_horizon, 14))
@@ -294,7 +293,7 @@ class FlexivTrajectoryVisualizer:
     ) -> None:
         """Plot comparison between previous actions, current predicted actions, and RTC actions."""
         if rtc_actions is None or prev_action is None:
-            logger.info("RTC actions or previous actions not available; skipping action block comparison plot.")
+            print("RTC actions or previous actions not available; skipping action block comparison plot.")
             return
 
         actual_action_dim = 14
@@ -342,7 +341,7 @@ class FlexivTrajectoryVisualizer:
 
         if save_path:
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
-            logger.info(f"Saved action block comparison to {save_path}")
+            print(f"Saved action block comparison to {save_path}")
         else:
             plt.show()
         plt.close()
@@ -771,7 +770,7 @@ class FlexivTrajectoryVisualizer:
         all_metrics = []
         
         for sample in samples:
-            logger.info(f"\nProcessing sample {sample['sample_id']}...")
+            print(f"\nProcessing sample {sample['sample_id']}...")
             
             # Run inference
             inference_result = self.run_inference_on_sample(sample)
