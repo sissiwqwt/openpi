@@ -56,6 +56,15 @@ class Policy(BasePolicy):
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
+        # 记录训练期的归一化配置，便于推理时对 prefix_actions 同步归一化
+        self._norm_stats = None
+        self._use_quantiles = False
+        for t in transforms:
+            if isinstance(t, _transforms.Normalize):
+                self._norm_stats = t.norm_stats
+                self._use_quantiles = t.use_quantiles
+                break
+
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
             self._model.eval()
@@ -103,6 +112,10 @@ class Policy(BasePolicy):
         # Convert all actions to relative increments from time_base
         base_action = action_chunk[time_base]
         action_chunk_relative = action_chunk - base_action
+        print("action_chunk.shape: ", action_chunk.shape)
+
+        action_chunk_relative[:, 6] = action_chunk[:, 6]  # 第一个夹爪使用绝对值
+        action_chunk_relative[:, 13] = action_chunk[:, 13]  # 第二个夹爪使用绝对值
         
         # Extract remainder starting from time_base
         remainder = action_chunk_relative[time_base:]
@@ -147,6 +160,14 @@ class Policy(BasePolicy):
         if use_rtc and self._prev_actions is not None:
             try:
                 prefix_actions = self._shift_prefix_actions(self._prev_actions, time_base)
+                # 对 prefix_actions 做与训练一致的归一化，使其与当前输入同尺度
+                if prefix_actions is not None and self._norm_stats is not None:
+                    normed = _transforms.Normalize(
+                        self._norm_stats,
+                        use_quantiles=self._use_quantiles,
+                        strict=False,  # 仅处理 actions，不要求其它键
+                    )({"actions": prefix_actions})
+                    prefix_actions = normed["actions"]
             except Exception as e:
                 logging.warning(f"Failed to shift prefix actions: {e}, proceeding without prefix_actions")
                 use_rtc = False
@@ -181,7 +202,6 @@ class Policy(BasePolicy):
             actions_rtc = self._sample_actions_rtc(sample_rng_or_pytorch_device, observation, **sample_kwargs_rtc)
             actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
             model_time = time.monotonic() - start_time
-            
             outputs = {
                 "state": inputs["state"],
                 "actions": actions_rtc,  # Use RTC actions as the main output
@@ -214,18 +234,14 @@ class Policy(BasePolicy):
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
         # Save actions before output transform for next iteration's prefix_actions
-        if "actions" in outputs :
-            actions_to_save = outputs["actions"]
-            # Ensure 2D shape (action_horizon, action_dim)
-            if actions_to_save.ndim == 1:
-                actions_to_save = actions_to_save[np.newaxis, :]
-            self._prev_actions = actions_to_save.copy()
 
         outputs = self._output_transform(outputs)
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
-        
+        if use_rtc and prefix_actions is not None and time_base is not 0:
+            outputs2 = self._output_transform(outputs2)
+            outputs["prefix_actions"] = outputs2["actions"]
         # Plot comparison if use_rtc is True
         # if use_rtc and prefix_actions is not None and time_base is not 0:
         #     outputs1 = self._output_transform(outputs1)
@@ -236,7 +252,12 @@ class Policy(BasePolicy):
         #         actions_rtc=outputs.get("actions"),
         #         actions=outputs1.get("actions"),
         #     )
-        
+        if "actions" in outputs :
+            actions_to_save = outputs["actions"]
+            # print("actions_to_save:{}", actions_to_save[1][:3])
+            # Ensure 2D shape (action_horizon, action_dim)
+            self._prev_actions = actions_to_save.copy()
+            
         return outputs
 
     def _plot_three_trajectory_comparison(

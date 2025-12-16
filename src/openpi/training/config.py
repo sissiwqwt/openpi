@@ -754,7 +754,7 @@ _CONFIGS = [
         name="pi05_sort_tubes_1127",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1127", # change name here
+            repo_id="flexiv/sort_tubes_1126", # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),

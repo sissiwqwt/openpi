@@ -356,17 +356,22 @@ class Pi0(_model.BaseModel):
                     return x_t - v_t * t, v_t
 
                 x_0, vjp_fun, v_t = jax.vjp(denoiser, x_t, has_aux=True)
-                error = (y - x_0) * get_prefix_weights(inference_delay, prefix_attention_horizon + inference_delay, prefix_actions.shape[1], prefix_attention_schedule)[:, None]
-                jax.debug.print("y {}", y[0][0])
-                jax.debug.print("x_0 {}", x_0[0][0])
-                jax.debug.print("error {}", error[0][0])
+                weights = get_prefix_weights(inference_delay, prefix_attention_horizon + inference_delay, prefix_actions.shape[1], prefix_attention_schedule)
+                # jax.debug.print("weights {}", weights)
+                error = (y - x_0) * weights[:, None]
+                jax.debug.print("y {}", y[1][:3])
+                jax.debug.print("x_0 {}", x_0[1][:3])
+                jax.debug.print("error {}", error[1][:3])
                 pinv_correction = vjp_fun(error)[0]
-                jax.debug.print("pinv_correction {}", pinv_correction[0][0])
                 # constants from paper
                 inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
                 c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
                 guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
-                return v_t - guidance_weight * pinv_correction
+                jax.debug.print("guidance_weight {}", guidance_weight)
+                jax.debug.print("v_t {}", v_t[1][:3])
+                result = v_t - guidance_weight * pinv_correction
+                # jax.debug.print("result {}", result[0])
+                return result
 
             return _pinv_corrected_velocity(x_t, prefix_actions)
 
@@ -409,6 +414,8 @@ class Pi0(_model.BaseModel):
         def rtc_step(carry):
             x_t, time = carry
             guided_vt = pinv_corrected_velocity(v_t_step, x_t, time, prefix_actions, inference_delay, prefix_attention_horizon, max_guidance_weight, prefix_attention_schedule)
+            # jax.debug.print("x_t {}", x_t[0])
+            # jax.debug.print("guided_vt {}", guided_vt[1][:3])
             return x_t + dt * guided_vt, time + dt
 
         def cond(carry):

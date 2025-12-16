@@ -53,7 +53,7 @@ class FlexivTrajectoryVisualizer:
         self.rtc_time_base: int = 31
         self.rtc_config: Dict[str, float | int] = {
             "inference_delay": 16,
-            "prefix_attention_horizon": 5,
+            "prefix_attention_horizon": 10,
             "max_guidance_weight": 10.0
         }
         
@@ -95,7 +95,7 @@ class FlexivTrajectoryVisualizer:
             
             # Create dataset with specific episode
             dataset = LeRobotDataset(
-                repo_id="/mnt/data/used_dataset/sort_tubes_1127", 
+                repo_id="/mnt/data/used_dataset/sort_tubes_1126", 
                 delta_timestamps=delta_timestamps,
                 episodes=[episode_id]
             )
@@ -262,7 +262,11 @@ class FlexivTrajectoryVisualizer:
                 # Process prev_action: convert to relative actions from time_base and trim
                 base_action = previous_action_block[self.rtc_time_base]
                 action_chunk_relative = previous_action_block - base_action
+                if action_chunk_relative.shape[1] == 14:
+                    action_chunk_relative[:, 6] = previous_action_block[:, 6]  # 第一个夹爪使用绝对值
+                    action_chunk_relative[:, 13] = previous_action_block[:, 13]  # 第二个夹爪使用绝对值
                 trimmed_prev_action = action_chunk_relative[self.rtc_time_base:] if action_chunk_relative.shape[0] > self.rtc_time_base else action_chunk_relative[0:0]
+                trimmed_prev_action = rtc_result["prefix_actions"]
                 # Store new model output directly
                 self.prev_action = rtc_actions
             
@@ -333,7 +337,9 @@ class FlexivTrajectoryVisualizer:
             ax.plot(range(len(rtc_np)), rtc_np[:, i], label='RTC', linewidth=2, alpha=0.8, color='purple')
             ax.axvline(inference_delay, color='black', linestyle=':', linewidth=1.5, alpha=0.7, label='Inference Delay' if i == 0 else None)
             ax.set_xlim(0, max_len)
-            ax.set_ylabel(f'Joint {i}')
+            ax.set_ylabel(f'Dim {i}')
+            # 明确限制纵轴到[-0.25, 0.25]
+            ax.set_ylim(-0.15, 0.15)
             ax.legend(fontsize=8)
             ax.grid(True, alpha=0.3)
 
@@ -1058,7 +1064,7 @@ def main():
                        help="Configuration name")
     parser.add_argument("-ckpt", "--checkpoint", type=str, required=True,
                        help="Path to model checkpoint or GCS path")
-    parser.add_argument("--episode-id", type=int, default=0,
+    parser.add_argument("--episode-id", type=int, default=1,
                        help="Episode ID to visualize")
     parser.add_argument("--num-samples", type=int, default=5,
                        help="Number of samples to visualize from the episode")
