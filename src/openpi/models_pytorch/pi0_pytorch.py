@@ -459,3 +459,313 @@ class PI0Pytorch(nn.Module):
         suffix_out = suffix_out[:, -self.config.action_horizon :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)
+
+    @torch.no_grad()
+    def sample_actions_rtc(self, device, observation, noise=None, num_steps=10, **kwargs) -> Tensor:
+        """使用 RTC 方法进行完整的推理前向传播并计算动作。
+        
+        该方法通过 Real-Time Chunking (RTC) 技术生成动作序列，使用前一个动作块的剩余部分进行引导。
+        
+        Args:
+            device: 计算设备
+            observation: 观察数据
+            noise: 初始噪声，如果为 None 则自动采样
+            num_steps: 去噪步数
+            **kwargs: 额外参数，包括：
+                - prefix_actions: 前一个动作块的剩余部分
+                - inference_delay: 用于引导的前缀时间步数
+                - prefix_attention_horizon: 前缀注意力的时间范围
+                - max_guidance_weight: 最大引导权重
+                - prefix_attention_schedule: 权重调度策略 ("ZEROS", "ONES", "LINEAR", "EXP")，默认 "LINEAR"
+                
+        Returns:
+            生成的动作张量，形状为 (batch_size, action_horizon, action_dim)
+        """
+        # 从 kwargs 中提取 RTC 相关参数
+        prefix_actions = kwargs.get("prefix_actions")
+        inference_delay = kwargs.get("inference_delay")
+        prefix_attention_horizon = kwargs.get("prefix_attention_horizon")
+        max_guidance_weight = kwargs.get("max_guidance_weight")
+        prefix_attention_schedule = kwargs.get("prefix_attention_schedule", "LINEAR")
+
+        bsize = observation.state.shape[0]
+        if noise is None:
+            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
+            noise = self.sample_noise(actions_shape, device)
+
+        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        # Compute image and language key value cache
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+
+        _, past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+        )
+
+        dt = -1.0 / num_steps
+        dt = torch.tensor(dt, dtype=torch.float32, device=device)
+
+        x_t = noise
+        time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        while time >= -dt / 2:
+            expanded_time = time.expand(bsize)
+            v_t = self.denoise_step_rtc(
+                state,
+                prefix_pad_masks,
+                past_key_values,
+                x_t,
+                expanded_time,
+                prefix_actions,
+                inference_delay,
+                prefix_attention_horizon,
+                max_guidance_weight,
+                prefix_attention_schedule,
+            )
+
+            # Euler step - use new tensor assignment instead of in-place operation
+            x_t = x_t + dt * v_t
+            time += dt
+        return x_t
+
+    def denoise_step_rtc(
+        self,
+        state,
+        prefix_pad_masks,
+        past_key_values,
+        x_t,
+        expanded_time,
+        prefix_actions,
+        inference_delay,
+        prefix_attention_horizon,
+        max_guidance_weight,
+        prefix_attention_schedule=" EXP",
+    ) -> Tensor:
+        """RTC 引导包装器，用于现有的去噪器。
+        
+        该方法实现了 Real-Time Chunking (RTC) 技术，通过前缀引导改进去噪过程。
+        
+        Args:
+            state: 状态信息
+            prefix_pad_masks: 前缀填充掩码
+            past_key_values: 缓存的键值对
+            x_t: 当前的噪声状态，形状为 (batch_size, action_horizon, action_dim)
+            expanded_time: 扩展后的时间步，形状为 (batch_size,)
+            prefix_actions: 前一个动作块的剩余部分，用于引导
+            inference_delay: 用于引导的前缀时间步数
+            prefix_attention_horizon: 前缀注意力的时间范围
+            max_guidance_weight: 最大引导权重
+            prefix_attention_schedule: 权重调度策略 ("ZEROS", "ONES", "LINEAR", "EXP")
+        
+        Returns:
+            引导后的速度张量 v_t
+        """
+
+        # 在原始实现中，时间从 0 到 1
+        # 在我们的实现中，时间从 1 到 0
+        # 所以需要反转时间
+        # expanded_time 的形状是 (batch_size,)，需要提取标量值来计算 tau
+        tau = 1 - expanded_time
+
+        x_t = x_t.clone().detach()
+
+        squeezed = False
+        if len(x_t.shape) < 3:
+            # Add batch dimension
+            x_t = x_t.unsqueeze(0)
+            squeezed = True
+
+        if len(prefix_actions.shape) < 3:
+            # Add batch dimension
+            prefix_actions = prefix_actions.unsqueeze(0)
+
+
+
+        batch_size = x_t.shape[0]
+        action_chunk_size = x_t.shape[1]
+        action_dim = x_t.shape[2]
+
+        if prefix_actions.shape[1] < action_chunk_size or prefix_actions.shape[2] < action_dim:
+            padded = torch.zeros(batch_size, action_chunk_size, action_dim).to(x_t.device)
+            padded[:, : prefix_actions.shape[1], : prefix_actions.shape[2]] = prefix_actions
+            prefix_actions = padded
+
+        assert prefix_actions.shape == x_t.shape, (
+            "The padded previous chunk must be the same size as the input tensor"
+        )
+
+        weights = (
+            self.get_prefix_weights(
+                inference_delay, 
+                inference_delay + prefix_attention_horizon, 
+                action_chunk_size,
+                prefix_attention_schedule
+            )
+            .to(x_t.device)
+            .unsqueeze(0)
+            .unsqueeze(-1)
+        )
+
+        with torch.enable_grad():
+            # x_t = x_t.detach().requires_grad_(True)
+            v_t = self.denoise_step(
+                state,
+                prefix_pad_masks,
+                past_key_values,
+                x_t,
+                expanded_time,
+            )
+            x_t.requires_grad_(True)
+
+            # 计算预测的最终状态 x1_t
+            # expanded_time 的形状是 (batch_size,)，需要扩展为 (batch_size, 1, 1) 以匹配 x_t 的形状
+            time_expanded_for_mul = expanded_time[:, None, None]
+            x1_t = x_t - time_expanded_for_mul * v_t  # noqa: N806
+            err = (prefix_actions - x1_t) * weights
+            grad_outputs = err.clone().detach()
+            correction = torch.autograd.grad(x1_t, x_t, grad_outputs, retain_graph=False)[0]
+
+        # 计算引导权重
+        # 使用传入的 max_guidance_weight 参数
+        if max_guidance_weight is None:
+            max_guidance_weight = 10.0  # 默认值
+        max_guidance_weight_tensor = torch.as_tensor(max_guidance_weight, device=x_t.device)
+        
+        # tau 可能是张量（batch_size,），需要确保正确处理
+        tau_tensor = torch.as_tensor(tau, device=x_t.device)
+        squared_one_minus_tau = (1 - tau_tensor) ** 2
+        inv_r2 = (squared_one_minus_tau + tau_tensor**2) / (squared_one_minus_tau)
+        c = torch.nan_to_num((1 - tau_tensor) / tau_tensor, posinf=max_guidance_weight_tensor)
+        guidance_weight = torch.nan_to_num(c * inv_r2, posinf=max_guidance_weight_tensor)
+        guidance_weight = torch.minimum(guidance_weight, max_guidance_weight_tensor)
+        
+        # guidance_weight 的形状可能是 (batch_size,)，需要扩展以匹配 correction 的形状
+        if guidance_weight.ndim == 1:
+            guidance_weight = guidance_weight[:, None, None]
+        print("correction:{}", correction[0][10][:3])
+        print("err:{}", err[0][10][:3])
+        result = v_t - guidance_weight * err 
+
+        # Remove the batch dimension if it was added
+        if squeezed:
+            result = result.squeeze(0)
+            correction = correction.squeeze(0)
+            x1_t = x1_t.squeeze(0)
+            err = err.squeeze(0)
+        print("prefix_actions:{}", prefix_actions[0][1][:3])
+        print("x1_t:{}", x1_t[0][1][:3])
+        # print("err:{}", err[0][1][:3])
+        print("guidance_weight:{}", guidance_weight)
+
+        return result
+
+    def get_prefix_weights(self, start, end, total, schedule="LINEAR"):
+        """计算 RTC 前缀权重。
+        
+        根据指定的调度策略，计算不同位置的权重，用于引导去噪过程。
+        
+        Args:
+            start: 权重为 1 的起始位置
+            end: 权重开始衰减到 0 的结束位置  
+            total: 总的动作步数
+            schedule: 权重调度策略 ("ZEROS", "ONES", "LINEAR", "EXP")
+            
+        Returns:
+            形状为 (total,) 的权重张量
+        """
+        start = min(start, end)
+
+        if schedule == "ZEROS":
+            # ZEROS 策略：前 start 个位置权重为 1，其余为 0
+            weights = torch.zeros(total)
+            weights[:start] = 1.0
+        elif schedule == "ONES":
+            # ONES 策略：前 end 个位置权重为 1，其余为 0
+            weights = torch.ones(total)
+            weights[end:] = 0.0
+        elif schedule == "LINEAR":
+            # LINEAR 策略：线性衰减
+            lin_weights = self._linweights(start, end, total)
+            weights = self._add_trailing_zeros(lin_weights, total, end)
+            weights = self._add_leading_ones(weights, start, total)
+        elif schedule == "EXP":
+            # EXP 策略：指数衰减
+            lin_weights = self._linweights(start, end, total)
+            lin_weights = lin_weights * torch.expm1(lin_weights).div(math.e - 1)
+            weights = self._add_trailing_zeros(lin_weights, total, end)
+            weights = self._add_leading_ones(weights, start, total)
+        else:
+            # 默认使用 LINEAR
+            lin_weights = self._linweights(start, end, total)
+            weights = self._add_trailing_zeros(lin_weights, total, end)
+            weights = self._add_leading_ones(weights, start, total)
+
+        return weights
+
+    def _linweights(self, start, end, total):
+        """生成线性衰减权重。
+        
+        在 [start, end) 区间内生成从 1 到 0 的线性衰减权重。
+        
+        Args:
+            start: 衰减开始位置
+            end: 衰减结束位置
+            total: 总长度
+            
+        Returns:
+            线性衰减的权重张量
+        """
+        skip_steps_at_end = max(total - end, 0)
+        linspace_steps = total - skip_steps_at_end - start
+
+        if end <= start or linspace_steps <= 0:
+            return torch.tensor([])
+
+        # 生成从 1 到 0 的线性权重，去掉首尾端点
+        return torch.linspace(1, 0, linspace_steps + 2)[1:-1]
+
+    def _add_trailing_zeros(self, weights, total, end):
+        """在权重张量末尾添加零。
+        
+        Args:
+            weights: 现有权重张量
+            total: 目标总长度
+            end: 非零权重的结束位置
+            
+        Returns:
+            添加了尾部零的权重张量
+        """
+        zeros_len = total - end
+
+        if zeros_len <= 0:
+            return weights
+
+        zeros = torch.zeros(zeros_len)
+        return torch.cat([weights, zeros])
+
+    def _add_leading_ones(self, weights, start, total):
+        """在权重张量开头添加 1。
+        
+        Args:
+            weights: 现有权重张量
+            start: 权重为 1 的起始区域长度
+            total: 目标总长度
+            
+        Returns:
+            添加了前导 1 的权重张量
+        """
+        ones_len = min(start, total)
+
+        if ones_len <= 0:
+            return weights
+
+        ones = torch.ones(ones_len)
+        return torch.cat([ones, weights])

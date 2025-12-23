@@ -13,11 +13,13 @@ import numpy as np
 from openpi_client import base_policy as _base_policy
 import torch
 from typing_extensions import override
+from scipy.spatial.transform import Rotation
 
 from openpi import transforms as _transforms
 from openpi.models import model as _model
 from openpi.shared import array_typing as at
 from openpi.shared import nnx_utils
+from openpi.training import dsl_pose_utils as dsl
 
 BasePolicy: TypeAlias = _base_policy.BasePolicy
 
@@ -118,7 +120,8 @@ class Policy(BasePolicy):
         action_chunk_relative[:, 13] = action_chunk[:, 13]  # 第二个夹爪使用绝对值
         
         # Extract remainder starting from time_base
-        remainder = action_chunk_relative[time_base:]
+        remainder = action_chunk_relative[time_base+1:]
+        # remainder = action_chunk[time_base:]
         # Pad zeros on the right side to maintain the original length
         pad_length = action_chunk.shape[0] - remainder.shape[0]
         if pad_length > 0:
@@ -130,6 +133,8 @@ class Policy(BasePolicy):
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None, time_base: int | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
+        # Store original obs for later use in prefix_actions processing
+        original_obs = jax.tree.map(lambda x: x, obs)
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
         if not self._is_pytorch_model:
@@ -200,16 +205,15 @@ class Policy(BasePolicy):
             # Call both methods for comparison
             start_time = time.monotonic()
             actions_rtc = self._sample_actions_rtc(sample_rng_or_pytorch_device, observation, **sample_kwargs_rtc)
-            actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
             model_time = time.monotonic() - start_time
             outputs = {
                 "state": inputs["state"],
                 "actions": actions_rtc,  # Use RTC actions as the main output
             }
-            outputs1 = {
-                "state": inputs["state"],
-                "actions": actions,
-            }
+            # outputs1 = {
+            #     "state": inputs["state"],
+            #     "actions": actions,
+            # }
             outputs2 = {
                 "state": inputs["state"],
                 "actions": prefix_actions,

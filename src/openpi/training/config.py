@@ -30,6 +30,7 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 import openpi.training.dsl_pose_utils as dsl
+import openpi.policies.jaka_policy as jaka_policy
 
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
@@ -610,7 +611,52 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             model_transforms=model_transforms,
         )
 
+@dataclasses.dataclass(frozen=True)
+class LeRobotJakaDataConfig(DataConfigFactory):
+    """
+    This config is used to configure transforms that are applied at various parts of the data pipeline.
+    For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
+    comments below.
+    """
 
+    extra_delta_transform: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "image": "image",
+                        "wrist_image": "wrist_image",
+                        "state": "state",
+                        "actions": "actions",
+                        "task": "task",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[jaka_policy.JakaInputs(model_type=model_config.model_type)],
+            outputs=[jaka_policy.JakaOutputs()],
+        )
+
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        # We return all data transforms for training and inference. No need to change anything here.
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
 @dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
@@ -709,6 +755,38 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
+        name="pi05_jaka_rel_joint",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=16,  # pi05 is trained with 32-dim actions
+            action_horizon=50,
+        ),
+        data=LeRobotJakaDataConfig(
+            repo_id="/mnt/model/wlz/real_stack_purple_toy_joint_old",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        batch_size=32,
+    ),
+    TrainConfig(
+        name="pi05_jaka_abs_joint",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=16,  # pi05 is trained with 32-dim actions
+            action_horizon=50,
+        ),
+        data=LeRobotJakaDataConfig(
+            repo_id="/mnt/model/wlz/real_stack_purple_toy_joint_old",
+            base_config=DataConfig(prompt_from_task=True),
+            # extra_delta_transform=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        batch_size=32,
+    ),
+    TrainConfig(
         name="pi05_sort_lego_1128",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
@@ -754,7 +832,7 @@ _CONFIGS = [
         name="pi05_sort_tubes_1127",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1126", # change name here
+            repo_id="flexiv/sort_tubes_1127", # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),
@@ -1639,6 +1717,7 @@ _CONFIGS = [
         exp_name="debug_pi05",
         wandb_enabled=False,
     ),
+
     #
     # RoboArena configs.
     #

@@ -27,6 +27,9 @@ from openpi.policies import bimanual_flexiv_policy
 from openpi.policies import async_biflexiv_policy
 from openpi.shared import download
 
+import torch._inductor.config as cfg
+cfg.max_autotune = False
+
 
 class FlexivTrajectoryVisualizer:
     """Visualizes bimanual flexiv policy inference trajectories."""
@@ -53,7 +56,7 @@ class FlexivTrajectoryVisualizer:
         self.rtc_time_base: int = 31
         self.rtc_config: Dict[str, float | int] = {
             "inference_delay": 16,
-            "prefix_attention_horizon": 10,
+            "prefix_attention_horizon": 20,
             "max_guidance_weight": 10.0
         }
         
@@ -95,7 +98,7 @@ class FlexivTrajectoryVisualizer:
             
             # Create dataset with specific episode
             dataset = LeRobotDataset(
-                repo_id="/mnt/data/used_dataset/sort_tubes_1126", 
+                repo_id="/mnt/data/used_dataset/sort_tubes_1127", 
                 delta_timestamps=delta_timestamps,
                 episodes=[episode_id]
             )
@@ -307,16 +310,9 @@ class FlexivTrajectoryVisualizer:
 
         actual_action_dim = 14
 
-        def _to_numpy(actions: Any) -> np.ndarray:
-            if hasattr(actions, 'detach'):
-                return actions.detach().cpu().numpy()
-            if hasattr(actions, 'device'):
-                return np.array(actions)
-            return np.array(actions)
-
-        prev_np = _to_numpy(prev_action)
-        pred_np = _to_numpy(predicted_actions)
-        rtc_np = _to_numpy(rtc_actions)
+        prev_np = prev_action
+        pred_np = predicted_actions
+        rtc_np = rtc_actions
 
         if prev_np.shape[-1] > actual_action_dim:
             prev_np = prev_np[:, :actual_action_dim]
@@ -1064,7 +1060,7 @@ def main():
                        help="Configuration name")
     parser.add_argument("-ckpt", "--checkpoint", type=str, required=True,
                        help="Path to model checkpoint or GCS path")
-    parser.add_argument("--episode-id", type=int, default=1,
+    parser.add_argument("--episode-id", type=int, default=0,
                        help="Episode ID to visualize")
     parser.add_argument("--num-samples", type=int, default=5,
                        help="Number of samples to visualize from the episode")

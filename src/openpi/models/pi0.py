@@ -353,24 +353,24 @@ class Pi0(_model.BaseModel):
             ) -> jax.Array: # [ah ad]
                 def denoiser(x_t: jax.Array) -> tuple[jax.Array, jax.Array]: # [ah ad]
                     v_t = v_t_fn(x_t, t)
-                    return x_t - v_t * t, v_t
-
+                    return (x_t - v_t * t), v_t
+                
                 x_0, vjp_fun, v_t = jax.vjp(denoiser, x_t, has_aux=True)
                 weights = get_prefix_weights(inference_delay, prefix_attention_horizon + inference_delay, prefix_actions.shape[1], prefix_attention_schedule)
                 # jax.debug.print("weights {}", weights)
                 error = (y - x_0) * weights[:, None]
-                jax.debug.print("y {}", y[1][:3])
-                jax.debug.print("x_0 {}", x_0[1][:3])
-                jax.debug.print("error {}", error[1][:3])
+                jax.debug.print("y {}", y[0][:3])
+                jax.debug.print("x_0 {}", x_0[0][:3])
+                jax.debug.print("error {}", error[0][:3])
                 pinv_correction = vjp_fun(error)[0]
                 # constants from paper
                 inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
                 c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
                 guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
                 jax.debug.print("guidance_weight {}", guidance_weight)
-                jax.debug.print("v_t {}", v_t[1][:3])
-                result = v_t - guidance_weight * pinv_correction
-                # jax.debug.print("result {}", result[0])
+                # result = v_t - guidance_weight * pinv_correction
+                result = v_t - guidance_weight * error
+                jax.debug.print("pinv_correction {}", pinv_correction[0][:3])
                 return result
 
             return _pinv_corrected_velocity(x_t, prefix_actions)
