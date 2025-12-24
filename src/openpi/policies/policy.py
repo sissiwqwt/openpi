@@ -58,14 +58,6 @@ class Policy(BasePolicy):
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
-        # 记录训练期的归一化配置，便于推理时对 prefix_actions 同步归一化
-        self._norm_stats = None
-        self._use_quantiles = False
-        for t in transforms:
-            if isinstance(t, _transforms.Normalize):
-                self._norm_stats = t.norm_stats
-                self._use_quantiles = t.use_quantiles
-                break
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -112,16 +104,8 @@ class Policy(BasePolicy):
             )
         
         # Convert all actions to relative increments from time_base
-        base_action = action_chunk[time_base]
-        action_chunk_relative = action_chunk - base_action
-        print("action_chunk.shape: ", action_chunk.shape)
-
-        action_chunk_relative[:, 6] = action_chunk[:, 6]  # 第一个夹爪使用绝对值
-        action_chunk_relative[:, 13] = action_chunk[:, 13]  # 第二个夹爪使用绝对值
-        
         # Extract remainder starting from time_base
-        remainder = action_chunk_relative[time_base+1:]
-        # remainder = action_chunk[time_base:]
+        remainder = action_chunk[time_base+1:]
         # Pad zeros on the right side to maintain the original length
         pad_length = action_chunk.shape[0] - remainder.shape[0]
         if pad_length > 0:
@@ -134,7 +118,6 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None, time_base: int | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         # Store original obs for later use in prefix_actions processing
-        original_obs = jax.tree.map(lambda x: x, obs)
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
         if not self._is_pytorch_model:
@@ -163,19 +146,53 @@ class Policy(BasePolicy):
         # Prepare prefix_actions if time_base is provided and we have previous actions
         prefix_actions: Optional[np.ndarray] = None
         if use_rtc and self._prev_actions is not None:
-            try:
-                prefix_actions = self._shift_prefix_actions(self._prev_actions, time_base)
-                # 对 prefix_actions 做与训练一致的归一化，使其与当前输入同尺度
-                if prefix_actions is not None and self._norm_stats is not None:
-                    normed = _transforms.Normalize(
-                        self._norm_stats,
-                        use_quantiles=self._use_quantiles,
-                        strict=False,  # 仅处理 actions，不要求其它键
-                    )({"actions": prefix_actions})
-                    prefix_actions = normed["actions"]
-            except Exception as e:
-                logging.warning(f"Failed to shift prefix actions: {e}, proceeding without prefix_actions")
-                use_rtc = False
+            prefix_actions = np.asarray(self._prev_actions)
+            if prefix_actions.ndim == 1:
+                prefix_actions = prefix_actions[None, ...]
+
+            # Map original obs (absolute) for reuse
+            rtc_inputs = jax.tree.map(lambda x: x, obs)
+            state_ref = np.asarray(rtc_inputs["observation/state"])
+
+            # Build base pose mats from absolute state (pos + axis-angle)
+            state_left_pose_mat = dsl.pose_to_mat(state_ref[:6])
+            state_right_pose_mat = dsl.pose_to_mat(state_ref[7:13])
+            if state_left_pose_mat.ndim == 3:
+                state_left_pose_mat = state_left_pose_mat[0]
+            if state_right_pose_mat.ndim == 3:
+                state_right_pose_mat = state_right_pose_mat[0]
+
+            abs_actions = []
+            for act in prefix_actions:
+                left_rel_pos, left_rel_rpy, left_grip = act[:3], act[3:6], act[6:7]
+                right_rel_pos, right_rel_rpy, right_grip = act[7:10], act[10:13], act[13:14]
+
+                left_rel_mat = np.eye(4, dtype=act.dtype)
+                left_rel_mat[:3, :3] = Rotation.from_euler("xyz", left_rel_rpy, degrees=False).as_matrix()
+                left_rel_mat[:3, 3] = left_rel_pos
+
+                right_rel_mat = np.eye(4, dtype=act.dtype)
+                right_rel_mat[:3, :3] = Rotation.from_euler("xyz", right_rel_rpy, degrees=False).as_matrix()
+                right_rel_mat[:3, 3] = right_rel_pos
+
+                left_abs_mat = dsl.convert_pose_mat_rep(left_rel_mat, state_left_pose_mat, pose_rep="relative", backward=True)
+                right_abs_mat = dsl.convert_pose_mat_rep(right_rel_mat, state_right_pose_mat, pose_rep="relative", backward=True)
+
+                left_abs_pose = dsl.mat_to_pose(left_abs_mat)
+                right_abs_pose = dsl.mat_to_pose(right_abs_mat)
+                abs_actions.append(np.concatenate([left_abs_pose, left_grip, right_abs_pose, right_grip], axis=-1))
+
+            prefix_actions_abs = np.stack(abs_actions, axis=0)
+            # Ensure a batch dimension so downstream transforms (e.g., AsyncBiFlexivInputs)
+            # can index batch->time->dim consistently.
+            if prefix_actions_abs.ndim == 2:
+                prefix_actions_abs = prefix_actions_abs[None, ...]
+
+            rtc_inputs["actions"] = prefix_actions_abs
+            rtc_inputs["observation/state"] = prefix_actions_abs[:, time_base, :]  # keep absolute reference with batch
+            rtc_inputs = self._input_transform(rtc_inputs)
+            prefix_actions = rtc_inputs["actions"]
+            prefix_actions = self._shift_prefix_actions(prefix_actions, time_base)
         
         if use_rtc:
             if self._sample_actions_rtc is None:

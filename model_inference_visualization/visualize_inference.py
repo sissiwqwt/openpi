@@ -242,58 +242,44 @@ class FlexivTrajectoryVisualizer:
         
         print(f"Running inference on sample {sample['sample_id']}...")
         
-        try:
-            previous_action_block = self.prev_action
-            base_result = self.policy.infer(obs_input)
-            predicted_actions = base_result["actions"]
-            inference_time = base_result.get('policy_timing', {}).get('infer_ms', 0)
-            rtc_actions: Optional[Any] = None
-            trimmed_prev_action: Optional[Any] = previous_action_block
+        previous_action_block = self.prev_action
+        base_result = self.policy.infer(obs_input)
+        predicted_actions = base_result["actions"]
+        inference_time = base_result.get('policy_timing', {}).get('infer_ms', 0)
+        rtc_actions: Optional[Any] = None
+        trimmed_prev_action: Optional[Any] = previous_action_block
 
-            if previous_action_block is None:
-                # First inference: no previous action, store model output directly
-                self.prev_action = predicted_actions
-                # For first inference, return empty prev_action since there's no previous action
-                trimmed_prev_action = None
-            else:
-                rtc_result = self.policy.infer(
-                    obs_input,
-                    time_base=self.rtc_time_base,
-                    rtc_config=self.rtc_config
-                )
-                rtc_actions = rtc_result["actions"]
-                # Process prev_action: convert to relative actions from time_base and trim
-                base_action = previous_action_block[self.rtc_time_base]
-                action_chunk_relative = previous_action_block - base_action
-                if action_chunk_relative.shape[1] == 14:
-                    action_chunk_relative[:, 6] = previous_action_block[:, 6]  # 第一个夹爪使用绝对值
-                    action_chunk_relative[:, 13] = previous_action_block[:, 13]  # 第二个夹爪使用绝对值
-                trimmed_prev_action = action_chunk_relative[self.rtc_time_base:] if action_chunk_relative.shape[0] > self.rtc_time_base else action_chunk_relative[0:0]
-                trimmed_prev_action = rtc_result["prefix_actions"]
-                # Store new model output directly
-                self.prev_action = rtc_actions
+        if previous_action_block is None:
+            # First inference: no previous action, store model output directly
+            self.prev_action = predicted_actions
+            # For first inference, return empty prev_action since there's no previous action
+            trimmed_prev_action = None
+        else:
+            rtc_result = self.policy.infer(
+                obs_input,
+                time_base=self.rtc_time_base,
+                rtc_config=self.rtc_config
+            )
+            rtc_actions = rtc_result["actions"]
+            # Process prev_action: convert to relative actions from time_base and trim
+            base_action = previous_action_block[self.rtc_time_base]
+            action_chunk_relative = previous_action_block - base_action
+            if action_chunk_relative.shape[1] == 14:
+                action_chunk_relative[:, 6] = previous_action_block[:, 6]  # 第一个夹爪使用绝对值
+                action_chunk_relative[:, 13] = previous_action_block[:, 13]  # 第二个夹爪使用绝对值
+            trimmed_prev_action = action_chunk_relative[self.rtc_time_base+1:] if action_chunk_relative.shape[0] > self.rtc_time_base+1 else action_chunk_relative[0:0]
+            trimmed_prev_action = rtc_result["prefix_actions"]
+            # Store new model output directly
+            self.prev_action = rtc_actions
+        
+        return {
+            'predicted_actions': predicted_actions,
+            'rtc_actions': rtc_actions,
+            'prev_action': trimmed_prev_action,
+            'inference_time': inference_time,
+            'success': True
+        }
             
-            return {
-                'predicted_actions': predicted_actions,
-                'rtc_actions': rtc_actions,
-                'prev_action': trimmed_prev_action,
-                'inference_time': inference_time,
-                'success': True
-            }
-            
-        except Exception as e:
-            print(f"[ERROR] Inference failed on sample {sample['sample_id']}: {e}")
-            
-            # Use zeros as fallback
-            fallback_actions = np.zeros((self.config.model.action_horizon, 14))
-            return {
-                'predicted_actions': fallback_actions,
-                'rtc_actions': None,
-                'prev_action': self.prev_action,
-                'inference_time': 0,
-                'success': False,
-                'error': str(e)
-            }
 
     def plot_action_block_comparison(
         self,
