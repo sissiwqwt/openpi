@@ -162,27 +162,29 @@ class Policy(BasePolicy):
             if state_right_pose_mat.ndim == 3:
                 state_right_pose_mat = state_right_pose_mat[0]
 
-            abs_actions = []
-            for act in prefix_actions:
-                left_rel_pos, left_rel_rpy, left_grip = act[:3], act[3:6], act[6:7]
-                right_rel_pos, right_rel_rpy, right_grip = act[7:10], act[10:13], act[13:14]
+            # Vectorized relative->absolute pose conversion for the entire prefix block
+            left_rel_pos, left_rel_rpy, left_grip = prefix_actions[..., :3], prefix_actions[..., 3:6], prefix_actions[..., 6:7]
+            right_rel_pos, right_rel_rpy, right_grip = prefix_actions[..., 7:10], prefix_actions[..., 10:13], prefix_actions[..., 13:14]
 
-                left_rel_mat = np.eye(4, dtype=act.dtype)
-                left_rel_mat[:3, :3] = Rotation.from_euler("xyz", left_rel_rpy, degrees=False).as_matrix()
-                left_rel_mat[:3, 3] = left_rel_pos
+            left_rel_mat = np.zeros(prefix_actions.shape[:-1] + (4, 4), dtype=prefix_actions.dtype)
+            left_rel_mat[..., :3, :3] = Rotation.from_euler("xyz", left_rel_rpy, degrees=False).as_matrix()
+            left_rel_mat[..., :3, 3] = left_rel_pos
+            left_rel_mat[..., 3, 3] = 1.0
 
-                right_rel_mat = np.eye(4, dtype=act.dtype)
-                right_rel_mat[:3, :3] = Rotation.from_euler("xyz", right_rel_rpy, degrees=False).as_matrix()
-                right_rel_mat[:3, 3] = right_rel_pos
+            right_rel_mat = np.zeros(prefix_actions.shape[:-1] + (4, 4), dtype=prefix_actions.dtype)
+            right_rel_mat[..., :3, :3] = Rotation.from_euler("xyz", right_rel_rpy, degrees=False).as_matrix()
+            right_rel_mat[..., :3, 3] = right_rel_pos
+            right_rel_mat[..., 3, 3] = 1.0
 
-                left_abs_mat = dsl.convert_pose_mat_rep(left_rel_mat, state_left_pose_mat, pose_rep="relative", backward=True)
-                right_abs_mat = dsl.convert_pose_mat_rep(right_rel_mat, state_right_pose_mat, pose_rep="relative", backward=True)
+            base_left = np.broadcast_to(state_left_pose_mat, left_rel_mat.shape)
+            base_right = np.broadcast_to(state_right_pose_mat, right_rel_mat.shape)
 
-                left_abs_pose = dsl.mat_to_pose(left_abs_mat)
-                right_abs_pose = dsl.mat_to_pose(right_abs_mat)
-                abs_actions.append(np.concatenate([left_abs_pose, left_grip, right_abs_pose, right_grip], axis=-1))
+            left_abs_mat = dsl.convert_pose_mat_rep(left_rel_mat, base_left, pose_rep="relative", backward=True)
+            right_abs_mat = dsl.convert_pose_mat_rep(right_rel_mat, base_right, pose_rep="relative", backward=True)
 
-            prefix_actions_abs = np.stack(abs_actions, axis=0)
+            left_abs_pose = dsl.mat_to_pose(left_abs_mat)
+            right_abs_pose = dsl.mat_to_pose(right_abs_mat)
+            prefix_actions_abs = np.concatenate([left_abs_pose, left_grip, right_abs_pose, right_grip], axis=-1)
             # Ensure a batch dimension so downstream transforms (e.g., AsyncBiFlexivInputs)
             # can index batch->time->dim consistently.
             if prefix_actions_abs.ndim == 2:
