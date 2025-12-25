@@ -26,16 +26,16 @@ BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 class Policy(BasePolicy):
     def __init__(
-        self,
-        model: _model.BaseModel,
-        *,
-        rng: at.KeyArrayLike | None = None,
-        transforms: Sequence[_transforms.DataTransformFn] = (),
-        output_transforms: Sequence[_transforms.DataTransformFn] = (),
-        sample_kwargs: dict[str, Any] | None = None,
-        metadata: dict[str, Any] | None = None,
-        pytorch_device: str = "cpu",
-        is_pytorch: bool = False,
+            self,
+            model: _model.BaseModel,
+            *,
+            rng: at.KeyArrayLike | None = None,
+            transforms: Sequence[_transforms.DataTransformFn] = (),
+            output_transforms: Sequence[_transforms.DataTransformFn] = (),
+            sample_kwargs: dict[str, Any] | None = None,
+            metadata: dict[str, Any] | None = None,
+            pytorch_device: str = "cpu",
+            is_pytorch: bool = False,
     ):
         """Initialize the Policy.
 
@@ -58,7 +58,6 @@ class Policy(BasePolicy):
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
-
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
             self._model.eval()
@@ -75,7 +74,7 @@ class Policy(BasePolicy):
                 self._sample_actions_rtc = nnx_utils.module_jit(model.sample_actions_rtc)
             else:
                 self._sample_actions_rtc = None
-        
+
         # Store previous actions for prefix_actions functionality
         self._prev_actions: Optional[np.ndarray] = None
 
@@ -85,27 +84,27 @@ class Policy(BasePolicy):
         This function converts all actions to relative increments from time_base,
         extracts the remainder of actions starting from time_base,
         and pads with zeros to maintain original length.
-        
+
         Args:
             action_chunk: Action chunk with shape (action_horizon, action_dim)
             time_base: Index in the original chunk that corresponds to current state (max(k_robot_orig, k_gripper_orig))
-        
+
         Returns:
             Shifted action chunk with same shape as input, where all actions are relative increments from time_base
         """
         if action_chunk.ndim != 2:
             raise ValueError(f"Expected action chunk with 2 dims, got shape {action_chunk.shape}")
-        
+
         if time_base < 0:
             time_base = 0
         if time_base >= action_chunk.shape[0]:
             raise ValueError(
                 f"time_base ({time_base}) must be less than action chunk length ({action_chunk.shape[0]})"
             )
-        
+
         # Convert all actions to relative increments from time_base
         # Extract remainder starting from time_base
-        remainder = action_chunk[time_base+1:]
+        remainder = action_chunk[time_base + 1:]
         # Pad zeros on the right side to maintain the original length
         pad_length = action_chunk.shape[0] - remainder.shape[0]
         if pad_length > 0:
@@ -115,7 +114,8 @@ class Policy(BasePolicy):
             return remainder
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None, time_base: int | None = None, rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
+    def infer(self, obs: dict, *, noise: np.ndarray | None = None, time_base: int | None = None,
+              rtc_config: dict[str, float | int] | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         # Store original obs for later use in prefix_actions processing
         inputs = jax.tree.map(lambda x: x, obs)
@@ -139,10 +139,10 @@ class Policy(BasePolicy):
             sample_kwargs["noise"] = noise
 
         observation = _model.Observation.from_dict(inputs)
-        
+
         # Determine which method to use based on time_base and rtc_config
         use_rtc = time_base is not None and rtc_config is not None
-        
+
         # Prepare prefix_actions if time_base is provided and we have previous actions
         prefix_actions: Optional[np.ndarray] = None
         if use_rtc and self._prev_actions is not None:
@@ -163,8 +163,10 @@ class Policy(BasePolicy):
                 state_right_pose_mat = state_right_pose_mat[0]
 
             # Vectorized relative->absolute pose conversion for the entire prefix block
-            left_rel_pos, left_rel_rpy, left_grip = prefix_actions[..., :3], prefix_actions[..., 3:6], prefix_actions[..., 6:7]
-            right_rel_pos, right_rel_rpy, right_grip = prefix_actions[..., 7:10], prefix_actions[..., 10:13], prefix_actions[..., 13:14]
+            left_rel_pos, left_rel_rpy, left_grip = prefix_actions[..., :3], prefix_actions[..., 3:6], prefix_actions[
+                ..., 6:7]
+            right_rel_pos, right_rel_rpy, right_grip = prefix_actions[..., 7:10], prefix_actions[..., 10:13], \
+            prefix_actions[..., 13:14]
 
             left_rel_mat = np.zeros(prefix_actions.shape[:-1] + (4, 4), dtype=prefix_actions.dtype)
             left_rel_mat[..., :3, :3] = Rotation.from_euler("xyz", left_rel_rpy, degrees=False).as_matrix()
@@ -195,32 +197,33 @@ class Policy(BasePolicy):
             rtc_inputs = self._input_transform(rtc_inputs)
             prefix_actions = rtc_inputs["actions"]
             prefix_actions = self._shift_prefix_actions(prefix_actions, time_base)
-        
+
         if use_rtc:
             if self._sample_actions_rtc is None:
                 raise ValueError("Model does not support sample_actions_rtc")
-            
+
             # Convert prefix_actions to appropriate format
             if self._is_pytorch_model:
                 prefix_actions_tensor = torch.from_numpy(np.array(prefix_actions)).to(self._pytorch_device)
             else:
                 prefix_actions_tensor = jnp.asarray(prefix_actions)
-            
+
             # Extract RTC parameters from rtc_config
             inference_delay = rtc_config.get("inference_delay")
             prefix_attention_horizon = rtc_config.get("prefix_attention_horizon")
             max_guidance_weight = rtc_config.get("max_guidance_weight")
-            
+
             if inference_delay is None or prefix_attention_horizon is None or max_guidance_weight is None:
-                raise ValueError("rtc_config must contain 'inference_delay', 'prefix_attention_horizon', and 'max_guidance_weight'")
-            
+                raise ValueError(
+                    "rtc_config must contain 'inference_delay', 'prefix_attention_horizon', and 'max_guidance_weight'")
+
             # Add RTC-specific parameters to sample_kwargs
             sample_kwargs_rtc = dict(sample_kwargs)
             sample_kwargs_rtc["prefix_actions"] = prefix_actions_tensor
             sample_kwargs_rtc["inference_delay"] = inference_delay
             sample_kwargs_rtc["prefix_attention_horizon"] = prefix_attention_horizon
             sample_kwargs_rtc["max_guidance_weight"] = max_guidance_weight
-            
+
             # Call both methods for comparison
             start_time = time.monotonic()
             actions_rtc = self._sample_actions_rtc(sample_rng_or_pytorch_device, observation, **sample_kwargs_rtc)
@@ -246,11 +249,11 @@ class Policy(BasePolicy):
                 "actions": sample_method(sample_rng_or_pytorch_device, observation, **sample_kwargs),
             }
             model_time = time.monotonic() - start_time
-        
+
         # Include prev_state if it exists in inputs
         if "prev_state" in inputs:
             outputs["prev_state"] = inputs["prev_state"]
-        
+
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
@@ -267,37 +270,37 @@ class Policy(BasePolicy):
             outputs["prefix_actions"] = outputs2["actions"]
         # Plot comparison if use_rtc is True
         # if use_rtc and prefix_actions is not None and time_base is not 0:
-        #     outputs1 = self._output_transform(outputs1)
-        #     outputs2 = self._output_transform(outputs2)
+        #     # outputs1 = self._output_transform(outputs1)
+        #     # outputs2 = self._output_transform(outputs2)
         #     # Use actions_standard for comparison plot (the standard method output)
         #     self._plot_three_trajectory_comparison(
         #         prefix_actions=outputs2.get("actions"),
         #         actions_rtc=outputs.get("actions"),
-        #         actions=outputs1.get("actions"),
+        #         # actions=outputs1.get("actions"),
         #     )
-        if "actions" in outputs :
+        if "actions" in outputs:
             actions_to_save = outputs["actions"]
             # print("actions_to_save:{}", actions_to_save[1][:3])
             # Ensure 2D shape (action_horizon, action_dim)
             self._prev_actions = actions_to_save.copy()
-            
+
         return outputs
 
     def _plot_three_trajectory_comparison(
-        self,
-        prefix_actions: np.ndarray,
-        actions_rtc: np.ndarray,
-        actions: np.ndarray,
-        save_path: Optional[str] = None,
+            self,
+            prefix_actions: np.ndarray,
+            actions_rtc: np.ndarray,
+            save_path: Optional[str] = None,
     ) -> None:
         """Plot comparison between prefix_actions, actions_rtc, and actions.
-        
+
         Args:
             prefix_actions: The prefix action sequence.
             actions_rtc: The RTC predicted action sequence.
             actions: The standard predicted action sequence.
             save_path: Optional path to save the plot. If None, displays the plot.
         """
+
         # Handle different shapes
         def normalize_actions(act):
             if act.ndim == 3:  # (batch, horizon, action_dim)
@@ -305,36 +308,31 @@ class Policy(BasePolicy):
             elif act.ndim == 2:  # (horizon, action_dim)
                 pass
             return act
-        
+
         prefix_actions = normalize_actions(prefix_actions)
         actions_rtc = normalize_actions(actions_rtc)
-        actions = normalize_actions(actions)
-        
+
         # Determine the actual action dimension (flexiv uses 14 DOF)
         actual_action_dim = 14
-        
+
         # Truncate to actual dimension if padded
         if prefix_actions.shape[-1] > actual_action_dim:
             prefix_actions = prefix_actions[:, :actual_action_dim]
         if actions_rtc.shape[-1] > actual_action_dim:
             actions_rtc = actions_rtc[:, :actual_action_dim]
-        if actions.shape[-1] > actual_action_dim:
-            actions = actions[:, :actual_action_dim]
-        
+
         # Find minimum length and dimension
-        min_len = min(len(prefix_actions), len(actions_rtc), len(actions))
+        min_len = min(len(prefix_actions), len(actions_rtc))
         min_action_dim = min(
             prefix_actions.shape[-1],
             actions_rtc.shape[-1],
-            actions.shape[-1],
-            50, 
+            50,
         )
-        
+
         # Truncate to same length and dimension
         prefix_actions_to_compare = prefix_actions[:min_len, :min_action_dim]
         actions_rtc_to_compare = actions_rtc[:min_len, :min_action_dim]
-        actions_to_compare = actions[:min_len, :min_action_dim]
-        
+
         # Convert to numpy arrays if they're tensors
         def to_numpy(arr):
             if hasattr(arr, 'detach'):  # PyTorch tensor
@@ -343,18 +341,17 @@ class Policy(BasePolicy):
                 return np.array(arr)
             else:
                 return np.array(arr)
-        
+
         prefix_actions_to_compare = to_numpy(prefix_actions_to_compare)
         actions_rtc_to_compare = to_numpy(actions_rtc_to_compare)
-        actions_to_compare = to_numpy(actions_to_compare)
-        
+
         # Create subplots for each action dimension
         fig, axes = plt.subplots(4, 4, figsize=(16, 12))
         axes = axes.flatten()
-        
+
         for i in range(min(min_action_dim, len(axes))):
             ax = axes[i]
-            
+
             # Plot three trajectories
             ax.plot(
                 prefix_actions_to_compare[:, i],
@@ -371,27 +368,18 @@ class Policy(BasePolicy):
                 color='red',
                 linestyle='--',
             )
-            ax.plot(
-                actions_to_compare[:, i],
-                label='Actions',
-                linewidth=2,
-                alpha=0.8,
-                color='green',
-                linestyle=':',
-            )
-            
-            ax.set_ylabel(f'Joint {i}')
+            ax.set_ylabel(f'Dim {i}')
             ax.legend(fontsize=8)
             ax.grid(True, alpha=0.3)
-        
+
         # Hide unused subplots
         for i in range(14, len(axes)):
             axes[i].set_visible(False)
-        
+
         axes[-4].set_xlabel('Time Step')
-        plt.suptitle('Trajectory Comparison: Prefix Actions vs Actions RTC vs Actions', fontsize=14, fontweight='bold')
+        plt.suptitle('Trajectory Comparison: Prefix Actions vs Actions RTC ', fontsize=14, fontweight='bold')
         plt.tight_layout()
-        
+
         if save_path:
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             logging.info(f"Saved trajectory comparison to {save_path}")
