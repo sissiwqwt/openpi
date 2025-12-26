@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 import logging
 import pathlib
+import threading
 import time
 from typing import Any, Optional, TypeAlias
 
@@ -8,6 +9,8 @@ import flax
 import flax.traverse_util
 import jax
 import jax.numpy as jnp
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 from openpi_client import base_policy as _base_policy
@@ -232,10 +235,6 @@ class Policy(BasePolicy):
                 "state": inputs["state"],
                 "actions": actions_rtc,  # Use RTC actions as the main output
             }
-            # outputs1 = {
-            #     "state": inputs["state"],
-            #     "actions": actions,
-            # }
             outputs2 = {
                 "state": inputs["state"],
                 "actions": prefix_actions,
@@ -265,19 +264,23 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
-        if use_rtc and prefix_actions is not None and time_base is not 0:
+        if use_rtc and prefix_actions is not None and time_base != 0:
             outputs2 = self._output_transform(outputs2)
             outputs["prefix_actions"] = outputs2["actions"]
         # Plot comparison if use_rtc is True
-        # if use_rtc and prefix_actions is not None and time_base is not 0:
-        #     # outputs1 = self._output_transform(outputs1)
-        #     # outputs2 = self._output_transform(outputs2)
-        #     # Use actions_standard for comparison plot (the standard method output)
-        #     self._plot_three_trajectory_comparison(
-        #         prefix_actions=outputs2.get("actions"),
-        #         actions_rtc=outputs.get("actions"),
-        #         # actions=outputs1.get("actions"),
-        #     )
+        if use_rtc and prefix_actions is not None and time_base != 0:
+            # Fire-and-forget plotting to avoid blocking inference
+            def _plot_async() -> None:
+                inference_plot_dir = pathlib.Path("./inference_plot")
+                inference_plot_dir.mkdir(parents=True, exist_ok=True)
+                save_path = inference_plot_dir / f"trajectory_comparison_{int(time.time() * 1e6)}_time_base_{time_base}.png"
+                self._plot_three_trajectory_comparison(
+                    prefix_actions=outputs.get("prefix_actions"),
+                    actions_rtc=outputs.get("actions"),
+                    time_base=time_base,
+                    save_path=str(save_path),
+                )
+            threading.Thread(target=_plot_async, daemon=True).start()
         if "actions" in outputs:
             actions_to_save = outputs["actions"]
             # print("actions_to_save:{}", actions_to_save[1][:3])
@@ -290,6 +293,7 @@ class Policy(BasePolicy):
             self,
             prefix_actions: np.ndarray,
             actions_rtc: np.ndarray,
+            time_base: int,
             save_path: Optional[str] = None,
     ) -> None:
         """Plot comparison between prefix_actions, actions_rtc, and actions.
@@ -377,10 +381,13 @@ class Policy(BasePolicy):
             axes[i].set_visible(False)
 
         axes[-4].set_xlabel('Time Step')
-        plt.suptitle('Trajectory Comparison: Prefix Actions vs Actions RTC ', fontsize=14, fontweight='bold')
+        plt.suptitle(f'Prefix Actions vs Actions RTC, time_base={time_base}', fontsize=14, fontweight='bold')
         plt.tight_layout()
 
         if save_path:
+            # Ensure the directory exists
+            save_path_obj = pathlib.Path(save_path)
+            save_path_obj.parent.mkdir(parents=True, exist_ok=True)
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             logging.info(f"Saved trajectory comparison to {save_path}")
         else:
