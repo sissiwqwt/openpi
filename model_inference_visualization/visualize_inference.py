@@ -19,6 +19,7 @@ from matplotlib.animation import FuncAnimation
 from mpl_toolkits.mplot3d import Axes3D
 import seaborn as sns
 from PIL import Image
+from scipy.spatial.transform import Rotation
 
 # OpenPI imports
 from openpi.training import config as _config
@@ -26,6 +27,7 @@ from openpi.policies import policy_config as _policy_config
 from openpi.policies import bimanual_flexiv_policy
 from openpi.policies import async_biflexiv_policy
 from openpi.shared import download
+from openpi.training import dsl_pose_utils as dsl
 
 import torch._inductor.config as cfg
 cfg.max_autotune = False
@@ -53,6 +55,7 @@ class FlexivTrajectoryVisualizer:
         print(f"Loading policy from {checkpoint_path}")
         self.policy = _policy_config.create_trained_policy(self.config, checkpoint_path)
         self.prev_action: Optional[np.ndarray] = None
+        self.prev_base_state: Optional[np.ndarray] = None
         self.rtc_time_base: int = 31
         self.rtc_config: Dict[str, float | int] = {
             "inference_delay": 16,
@@ -98,7 +101,7 @@ class FlexivTrajectoryVisualizer:
             
             # Create dataset with specific episode
             dataset = LeRobotDataset(
-                repo_id="/mnt/data/used_dataset/sort_tubes_1127", 
+                repo_id="/mnt/model/.cache/huggingface/hub/lerobot/flexiv/sort_lego_129+1216+1217+1219+1226_all", 
                 delta_timestamps=delta_timestamps,
                 episodes=[episode_id]
             )
@@ -243,43 +246,189 @@ class FlexivTrajectoryVisualizer:
         print(f"Running inference on sample {sample['sample_id']}...")
         
         previous_action_block = self.prev_action
-        base_result = self.policy.infer(obs_input)
-        predicted_actions = base_result["actions"]
-        inference_time = base_result.get('policy_timing', {}).get('infer_ms', 0)
+        previous_base_state = self.prev_base_state
         rtc_actions: Optional[Any] = None
         trimmed_prev_action: Optional[Any] = previous_action_block
 
         if previous_action_block is None:
-            # First inference: no previous action, store model output directly
+            # 仅首次推理执行基础推理
+            base_result = self.policy.infer(obs_input)
+            predicted_actions = base_result["actions"]
+            inference_time = base_result.get('policy_timing', {}).get('infer_ms', 0)
+            # 首次推理没有上一动作，直接存储基础输出
             self.prev_action = predicted_actions
-            # For first inference, return empty prev_action since there's no previous action
+            self.prev_base_state = sample.get('state')
             trimmed_prev_action = None
         else:
+            # 后续推理仅使用 rtc 推理，保持 predicted_actions 与 rtc_actions 一致
             rtc_result = self.policy.infer(
                 obs_input,
                 time_base=self.rtc_time_base,
                 rtc_config=self.rtc_config
             )
             rtc_actions = rtc_result["actions"]
+            predicted_actions = rtc_actions
+            inference_time = rtc_result.get('policy_timing', {}).get('infer_ms', 0)
             # Process prev_action: convert to relative actions from time_base and trim
-            base_action = previous_action_block[self.rtc_time_base]
-            action_chunk_relative = previous_action_block - base_action
-            if action_chunk_relative.shape[1] == 14:
-                action_chunk_relative[:, 6] = previous_action_block[:, 6]  # 第一个夹爪使用绝对值
-                action_chunk_relative[:, 13] = previous_action_block[:, 13]  # 第二个夹爪使用绝对值
-            trimmed_prev_action = action_chunk_relative[self.rtc_time_base+1:] if action_chunk_relative.shape[0] > self.rtc_time_base+1 else action_chunk_relative[0:0]
+            # base_action = previous_action_block[self.rtc_time_base]
+            # action_chunk_relative = previous_action_block - base_action
+            # if action_chunk_relative.shape[1] == 14:
+            #     action_chunk_relative[:, 6] = previous_action_block[:, 6]  # 第一个夹爪使用绝对值
+            #     action_chunk_relative[:, 13] = previous_action_block[:, 13]  # 第二个夹爪使用绝对值
             trimmed_prev_action = rtc_result["prefix_actions"]
             # Store new model output directly
             self.prev_action = rtc_actions
+            self.prev_base_state = sample.get('state')
         
         return {
             'predicted_actions': predicted_actions,
             'rtc_actions': rtc_actions,
             'prev_action': trimmed_prev_action,
+            'stored_prev_action': previous_action_block,
+            'stored_prev_base_state': previous_base_state,
             'inference_time': inference_time,
             'success': True
         }
-            
+
+    def plot_actions_absolute_vs_gt(
+        self,
+        predicted_actions: Any,
+        rtc_actions: Optional[Any],
+        prev_action: Optional[Any],
+        stored_prev_action: Optional[Any],
+        stored_prev_base_state: Optional[Any],
+        base_state: Optional[Any],
+        gt_actions: Optional[Any] = None,
+        time_base: int = 0,
+        save_path: Optional[pathlib.Path] = None,
+    ) -> None:
+        """Convert predicted/rtc/prev actions to absolute pose and compare with GT (from time_base+1)."""
+        if base_state is None or gt_actions is None:
+            print("Base state or GT actions missing; skip absolute-vs-GT plot.")
+            return
+
+        def _collapse(x: Any) -> np.ndarray:
+            arr = np.asarray(x)
+            if arr.ndim == 3 and arr.shape[0] == 1:
+                arr = arr[0]
+            return arr
+
+        try:
+            pred_abs = self._relative_actions_to_absolute(predicted_actions, base_state)
+            pred_abs = _collapse(pred_abs)
+        except Exception as e:
+            print(f"Failed to convert predicted_actions to absolute: {e}")
+            return
+
+        prev_abs = None
+        if prev_action is not None:
+            try:
+                prev_abs = self._relative_actions_to_absolute(prev_action, base_state)
+                prev_abs = _collapse(prev_abs)
+            except Exception as e:
+                print(f"Failed to convert prev_action to absolute: {e}")
+
+        stored_prev_abs = None
+        if stored_prev_action is not None and stored_prev_base_state is not None:
+            try:
+                stored_prev_abs = self._relative_actions_to_absolute(stored_prev_action, stored_prev_base_state)
+                stored_prev_abs = _collapse(stored_prev_abs)
+                # 截断到 time_base+1 之后
+                if stored_prev_abs.shape[0] > time_base + 1:
+                    stored_prev_abs = stored_prev_abs[time_base + 1 :]
+                else:
+                    stored_prev_abs = stored_prev_abs[0:0]
+            except Exception as e:
+                print(f"Failed to convert stored_prev_action to absolute: {e}")
+
+        rtc_abs = None
+        if rtc_actions is not None:
+            try:
+                rtc_abs = self._relative_actions_to_absolute(rtc_actions, base_state)
+                rtc_abs = _collapse(rtc_abs)
+            except Exception as e:
+                print(f"Failed to convert rtc_actions to absolute: {e}")
+
+        gt_np = _collapse(gt_actions)
+
+        actual_action_dim = 14
+        pred_abs = pred_abs[:, :actual_action_dim] if pred_abs.shape[-1] > actual_action_dim else pred_abs
+        if prev_abs is not None:
+            prev_abs = prev_abs[:, :actual_action_dim] if prev_abs.shape[-1] > actual_action_dim else prev_abs
+        if stored_prev_abs is not None:
+            stored_prev_abs = stored_prev_abs[:, :actual_action_dim] if stored_prev_abs.shape[-1] > actual_action_dim else stored_prev_abs
+        if rtc_abs is not None:
+            rtc_abs = rtc_abs[:, :actual_action_dim] if rtc_abs.shape[-1] > actual_action_dim else rtc_abs
+        gt_np = gt_np[:, :actual_action_dim] if gt_np.shape[-1] > actual_action_dim else gt_np
+        # NOTE:
+        # - Only `stored_prev_abs` is truncated from `time_base + 1` above.
+        # - All other trajectories (pred/prev/rtc/gt) should be plotted in full length.
+        # Therefore we do NOT align to the minimum length across sequences here.
+
+        fig, axes = plt.subplots(4, 4, figsize=(16, 12))
+        axes = axes.flatten()
+        for i in range(min(actual_action_dim, len(axes))):
+            ax = axes[i]
+            ax.plot(range(len(pred_abs)), pred_abs[:, i], label="Pred Abs", linewidth=2, alpha=0.8, color="red", linestyle="--")
+            if prev_abs is not None and len(prev_abs) > 0:
+                ax.plot(range(len(prev_abs)), prev_abs[:, i], label="Prev Abs", linewidth=2, alpha=0.8, color="green")
+            if stored_prev_abs is not None and len(stored_prev_abs) > 0:
+                ax.plot(range(len(stored_prev_abs)), stored_prev_abs[:, i], label="Stored Prev Abs", linewidth=2, alpha=0.8, color="blue", linestyle=":")
+            if rtc_abs is not None and len(rtc_abs) > 0:
+                ax.plot(range(len(rtc_abs)), rtc_abs[:, i], label="RTC Abs", linewidth=2, alpha=0.8, color="purple")
+            ax.plot(range(len(gt_np)), gt_np[:, i], label="GT", linewidth=2, alpha=0.8, color="black")
+            ax.set_ylabel(f"Dim {i}")
+            ax.grid(True, alpha=0.3)
+            ax.legend(fontsize=8)
+
+        for i in range(actual_action_dim, len(axes)):
+            axes[i].set_visible(False)
+
+        axes[-4].set_xlabel("Time Step")
+        plt.suptitle("Pred/RTC Absolute vs GT", fontsize=14, fontweight="bold")
+        plt.tight_layout()
+
+        if save_path:
+            plt.savefig(save_path, dpi=300, bbox_inches="tight")
+            print(f"Saved absolute vs GT plot to {save_path}")
+        else:
+            plt.show()
+        plt.close()
+
+    def _relative_actions_to_absolute(self, rel_actions: Any, base_state: Any) -> np.ndarray:
+        """Convert relative actions (pos + rpy + grip) to absolute (pos + axis-angle + grip) using a base state pose."""
+        actions = np.asarray(rel_actions)
+        state = np.asarray(base_state)
+
+        # Collapse batch dim if present
+        if actions.ndim == 3 and actions.shape[0] == 1:
+            actions = actions[0]
+        if state.ndim > 1:
+            state = state[0]
+
+        left_rel_pos, left_rel_rpy, left_grip = actions[..., :3], actions[..., 3:6], actions[..., 6:7]
+        right_rel_pos, right_rel_rpy, right_grip = actions[..., 7:10], actions[..., 10:13], actions[..., 13:14]
+
+        left_rel_mat = np.zeros(actions.shape[:-1] + (4, 4), dtype=actions.dtype)
+        left_rel_mat[..., :3, :3] = Rotation.from_euler("xyz", left_rel_rpy, degrees=False).as_matrix()
+        left_rel_mat[..., :3, 3] = left_rel_pos
+        left_rel_mat[..., 3, 3] = 1.0
+
+        right_rel_mat = np.zeros(actions.shape[:-1] + (4, 4), dtype=actions.dtype)
+        right_rel_mat[..., :3, :3] = Rotation.from_euler("xyz", right_rel_rpy, degrees=False).as_matrix()
+        right_rel_mat[..., :3, 3] = right_rel_pos
+        right_rel_mat[..., 3, 3] = 1.0
+
+        base_left = np.broadcast_to(dsl.pose_to_mat(state[:6]), left_rel_mat.shape)
+        base_right = np.broadcast_to(dsl.pose_to_mat(state[7:13]), right_rel_mat.shape)
+
+        left_abs_mat = dsl.convert_pose_mat_rep(left_rel_mat, base_left, pose_rep="relative", backward=True)
+        right_abs_mat = dsl.convert_pose_mat_rep(right_rel_mat, base_right, pose_rep="relative", backward=True)
+
+        left_abs_pose = dsl.mat_to_pose(left_abs_mat)
+        right_abs_pose = dsl.mat_to_pose(right_abs_mat)
+
+        return np.concatenate([left_abs_pose, left_grip, right_abs_pose, right_grip], axis=-1)
 
     def plot_action_block_comparison(
         self,
@@ -782,25 +931,28 @@ class FlexivTrajectoryVisualizer:
                 save_path=sample_dir / "trajectory_comparison.png"
             )
             
-            self.plot_action_horizon_comparison(
-                sample, inference_result, timestep=0,
-                save_path=sample_dir / "action_horizon_t0.png"
-            )
-            
-            if inference_result.get('rtc_actions') is not None and inference_result.get('prev_action') is not None:
+            if inference_result.get('rtc_actions') is not None:
                 self.plot_action_block_comparison(
-                    prev_action=inference_result['prev_action'],
+                    prev_action=inference_result.get('prev_action'),
                     predicted_actions=inference_result['predicted_actions'],
                     rtc_actions=inference_result['rtc_actions'],
                     inference_delay=int(self.rtc_config["inference_delay"]),
                     save_path=sample_dir / "action_block_comparison.png"
                 )
-            
-            self.plot_images_sequence(
-                sample,
-                save_path=sample_dir / "input_images.png"
-            )
-            
+
+            if inference_result.get('predicted_actions') is not None and sample.get("gt_actions") is not None:
+                self.plot_actions_absolute_vs_gt(
+                    predicted_actions=inference_result['predicted_actions'],
+                    rtc_actions=inference_result.get('rtc_actions'),
+                    prev_action=inference_result.get('prev_action'),
+                    stored_prev_action=inference_result.get('stored_prev_action'),
+                    stored_prev_base_state=inference_result.get('stored_prev_base_state'),
+                    base_state=sample.get("state"),
+                    gt_actions=sample.get("gt_actions"),
+                    time_base=self.rtc_time_base,
+                    save_path=sample_dir / "absolute_vs_gt.png",
+                )
+
             # Store sample and inference result for batch 3D plotting
             sample['inference_result'] = inference_result
             
@@ -828,216 +980,15 @@ class FlexivTrajectoryVisualizer:
             }
             
             # Plot aggregate metrics
-            self.plot_aggregate_metrics(all_metrics)
+            # self.plot_aggregate_metrics(all_metrics)
             
             # Plot combined 3D trajectories for all samples from the same episode
-            if samples:
-                self.plot_combined_3d_trajectories(samples, save_path=self.output_dir / "combined_3d_trajectories.png")
+            # if samples:
+            #     self.plot_combined_3d_trajectories(samples, save_path=self.output_dir / "combined_3d_trajectories.png")
         
         print(f"\nVisualization complete! Results saved to {self.output_dir}")
         return results
     
-    def plot_combined_3d_trajectories(self, samples: List[Dict], save_path: Optional[str] = None) -> None:
-        """Plot 3D trajectories for multiple samples from the same episode - K rows x 3 columns layout."""
-        if not samples:
-            return
-            
-        episode_source_id = samples[0].get('episode_source_id', 'Unknown')
-        num_samples = len(samples)
-        
-        # Create figure with K rows x 3 columns
-        fig = plt.figure(figsize=(18, 6 * num_samples))
-        
-        for sample_idx, sample in enumerate(samples):
-            if 'inference_result' not in sample:
-                continue
-                
-            inference_result = sample['inference_result']
-            gt_actions = sample['gt_actions']
-            pred_actions = inference_result['predicted_actions']
-            # For delta transforms, state is already in zero state space, so use state directly
-            initial_state = sample['state'] if 'prev_state' not in sample or sample['prev_state'] is None else sample['state'] + sample['prev_state']
-            frame_id = sample.get('sample_id', sample_idx)
-            
-            # Convert to numpy arrays if needed
-            if hasattr(gt_actions, 'detach'):
-                gt_actions = gt_actions.detach().cpu().numpy()
-            else:
-                gt_actions = np.array(gt_actions)
-                
-            if hasattr(pred_actions, 'detach'):
-                pred_actions = pred_actions.detach().cpu().numpy()
-            else:
-                pred_actions = np.array(pred_actions)
-                
-            if hasattr(initial_state, 'detach'):
-                initial_state = initial_state.detach().cpu().numpy()
-            else:
-                initial_state = np.array(initial_state)
-            
-            # Handle different shapes and truncate to 14 dimensions
-            if gt_actions.ndim == 3:
-                gt_actions = gt_actions.reshape(-1, gt_actions.shape[-1])
-            
-            actual_action_dim = 14
-            if gt_actions.shape[-1] > actual_action_dim:
-                gt_actions = gt_actions[:, :actual_action_dim]
-            if pred_actions.shape[-1] > actual_action_dim:
-                pred_actions = pred_actions[:, :actual_action_dim]
-            if initial_state.shape[-1] > actual_action_dim:
-                initial_state = initial_state[:actual_action_dim]
-            
-            # Ensure same length
-            min_len = min(len(gt_actions), len(pred_actions))
-            gt_actions = gt_actions[:min_len]
-            pred_actions = pred_actions[:min_len]
-            
-            # Extract initial positions from state
-            # New format: first 7 dims for left hand, last 7 dims for right hand
-            # Each hand: [x, y, z, rx, ry, rz, gripper_width]
-            left_hand_init_pos = initial_state[:3]  # xyz for left hand (first 3 of first 7)
-            right_hand_init_pos = initial_state[7:10]  # xyz for right hand (first 3 of last 7)
-            
-            # Extract absolute positions from actions
-            # New action format: first 7 dims for left hand, last 7 dims for right hand
-            # Each hand action: [abs_x, abs_y, abs_z, abs_rx, abs_ry, abs_rz, abs_gripper_width]
-            # GT trajectories - actions are already absolute positions
-            gt_left_positions = gt_actions[:, :3]  # Left hand xyz absolute positions (first 3 of first 7)
-            gt_right_positions = gt_actions[:, 7:10]  # Right hand xyz absolute positions (first 3 of last 7)
-            
-            # Create trajectory arrays including initial state
-            gt_left_trajectory = np.zeros((min_len + 1, 3))
-            gt_right_trajectory = np.zeros((min_len + 1, 3))
-            
-            # First point is the initial position from state
-            gt_left_trajectory[0] = left_hand_init_pos
-            gt_right_trajectory[0] = right_hand_init_pos
-            
-            # Subsequent points are the absolute positions from actions
-            gt_left_trajectory[1:min_len + 1] = gt_left_positions
-            gt_right_trajectory[1:min_len + 1] = gt_right_positions
-            
-            # Predicted trajectories - actions are already absolute positions
-            pred_left_positions = pred_actions[:, :3]  # Left hand xyz absolute positions (first 3 of first 7)
-            pred_right_positions = pred_actions[:, 7:10]  # Right hand xyz absolute positions (first 3 of last 7)
-            
-            pred_left_trajectory = np.zeros((min_len + 1, 3))
-            pred_right_trajectory = np.zeros((min_len + 1, 3))
-            
-            # First point is the initial position from state
-            pred_left_trajectory[0] = left_hand_init_pos
-            pred_right_trajectory[0] = right_hand_init_pos
-            
-            # Subsequent points are the absolute positions from actions
-            pred_left_trajectory[1:min_len + 1] = pred_left_positions
-            pred_right_trajectory[1:min_len + 1] = pred_right_positions
-            
-            # Create subplots for this sample (row sample_idx)
-            # Column 1: Combined view
-            ax1 = fig.add_subplot(num_samples, 3, sample_idx * 3 + 1, projection='3d')
-            
-            # Plot GT trajectories (dashed lines)
-            ax1.plot(gt_left_trajectory[:, 0], gt_left_trajectory[:, 1], gt_left_trajectory[:, 2], 
-                    'r--', linewidth=2, alpha=0.8, label='GT Left')
-            ax1.plot(gt_right_trajectory[:, 0], gt_right_trajectory[:, 1], gt_right_trajectory[:, 2], 
-                    'b--', linewidth=2, alpha=0.8, label='GT Right')
-            
-            # Plot Predicted trajectories (solid lines)
-            ax1.plot(pred_left_trajectory[:, 0], pred_left_trajectory[:, 1], pred_left_trajectory[:, 2], 
-                    'r-', linewidth=2, alpha=0.8, label='Pred Left')
-            ax1.plot(pred_right_trajectory[:, 0], pred_right_trajectory[:, 1], pred_right_trajectory[:, 2], 
-                    'b-', linewidth=2, alpha=0.8, label='Pred Right')
-            
-            # Mark start points
-            ax1.scatter(*gt_left_trajectory[0], color='red', s=60, marker='o', alpha=0.8)
-            ax1.scatter(*gt_right_trajectory[0], color='blue', s=60, marker='s', alpha=0.8)
-            
-            ax1.set_xlabel('X (m)')
-            ax1.set_ylabel('Y (m)')
-            ax1.set_zlabel('Z (m)')
-            ax1.set_title(f'Combined - Sample {frame_id}')
-            if sample_idx == 0:  # Only show legend on first row
-                ax1.legend(fontsize=8)
-            
-            # Column 2: Left hand only
-            ax2 = fig.add_subplot(num_samples, 3, sample_idx * 3 + 2, projection='3d')
-            
-            ax2.plot(gt_left_trajectory[:, 0], gt_left_trajectory[:, 1], gt_left_trajectory[:, 2], 
-                    'r--', linewidth=3, alpha=0.8, label='GT Left')
-            ax2.plot(pred_left_trajectory[:, 0], pred_left_trajectory[:, 1], pred_left_trajectory[:, 2], 
-                    'r-', linewidth=3, alpha=0.8, label='Pred Left')
-            
-            ax2.scatter(*gt_left_trajectory[0], color='red', s=60, marker='o', alpha=0.8)
-            ax2.scatter(*gt_left_trajectory[-1], color='red', s=60, marker='s', alpha=0.8)
-            
-            ax2.set_xlabel('X (m)')
-            ax2.set_ylabel('Y (m)')
-            ax2.set_zlabel('Z (m)')
-            ax2.set_title(f'Left Hand - Sample {frame_id}')
-            if sample_idx == 0:
-                ax2.legend(fontsize=8)
-            
-            # Column 3: Right hand only
-            ax3 = fig.add_subplot(num_samples, 3, sample_idx * 3 + 3, projection='3d')
-            
-            ax3.plot(gt_right_trajectory[:, 0], gt_right_trajectory[:, 1], gt_right_trajectory[:, 2], 
-                    'b--', linewidth=3, alpha=0.8, label='GT Right')
-            ax3.plot(pred_right_trajectory[:, 0], pred_right_trajectory[:, 1], pred_right_trajectory[:, 2], 
-                    'b-', linewidth=3, alpha=0.8, label='Pred Right')
-            
-            ax3.scatter(*gt_right_trajectory[0], color='blue', s=60, marker='o', alpha=0.8)
-            ax3.scatter(*gt_right_trajectory[-1], color='blue', s=60, marker='s', alpha=0.8)
-            
-            ax3.set_xlabel('X (m)')
-            ax3.set_ylabel('Y (m)')
-            ax3.set_zlabel('Z (m)')
-            ax3.set_title(f'Right Hand - Sample {frame_id}')
-            if sample_idx == 0:
-                ax3.legend(fontsize=8)
-        
-        plt.suptitle(f'3D Hand Trajectories - Episode {episode_source_id} (Visualizing {num_samples} samples)', 
-                    fontsize=16, fontweight='bold')
-        plt.tight_layout()
-        
-        if save_path:
-            plt.savefig(save_path, dpi=300, bbox_inches='tight')
-            print(f"Saved combined 3D trajectory plot to {save_path}")
-        else:
-            plt.show()
-        plt.close()
-    
-    def plot_aggregate_metrics(self, all_metrics: List[Dict]) -> None:
-        """Plot aggregate metrics across all samples."""
-        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-        
-        # MSE distribution
-        mse_values = [m['mse'] for m in all_metrics]
-        axes[0, 0].hist(mse_values, bins=10, alpha=0.7, edgecolor='black')
-        axes[0, 0].set_title('MSE Distribution')
-        axes[0, 0].set_xlabel('MSE')
-        axes[0, 0].set_ylabel('Frequency')
-        
-        # MAE distribution  
-        mae_values = [m['mae'] for m in all_metrics]
-        axes[0, 1].hist(mae_values, bins=10, alpha=0.7, edgecolor='black')
-        axes[0, 1].set_title('MAE Distribution')
-        axes[0, 1].set_xlabel('MAE')
-        axes[0, 1].set_ylabel('Frequency')
-        
-        # Inference time distribution
-        time_values = [m['inference_time'] for m in all_metrics]
-        axes[1, 0].hist(time_values, bins=10, alpha=0.7, edgecolor='black')
-        axes[1, 0].set_title('Inference Time Distribution')
-        axes[1, 0].set_xlabel('Time (ms)')
-        axes[1, 0].set_ylabel('Frequency')
-
-        plt.suptitle('Aggregate Metrics', fontsize=14, fontweight='bold')
-        plt.tight_layout()
-        
-        save_path = self.output_dir / "aggregate_metrics.png"
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
-        print(f"Saved aggregate metrics plot to {save_path}")
-        plt.close()
 
 
 def main():

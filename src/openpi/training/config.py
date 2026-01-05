@@ -755,10 +755,10 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
-        name="pi05_sort_lego_1224_linear_simple",
+        name="pi05_sort_lego_129+1216+1217+1219+1226_all",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/1224_sort_lego_linear",  # change name here
+            repo_id="flexiv/sort_lego_129+1216+1217+1219+1226_all",  # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),
@@ -773,7 +773,7 @@ _CONFIGS = [
         ema_decay=0.999,
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
+        num_train_steps=100_000,
     ),
     TrainConfig(
         name="pi05_jaka_rel_joint",

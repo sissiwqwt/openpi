@@ -80,6 +80,11 @@ class Policy(BasePolicy):
 
         # Store previous actions for prefix_actions functionality
         self._prev_actions: Optional[np.ndarray] = None
+        # Store the observation/state (absolute pose in umi coord system) that the previous actions were conditioned on.
+        # This is critical for RTC: previous actions are relative (pos+rpy) w.r.t. the *previous* base state, not the
+        # current state. If we rebase them using the wrong state, the reconstructed absolute trajectory can drift
+        # significantly and show counter-intuitive trends (e.g., z monotonicity flipping).
+        self._prev_state_abs: Optional[np.ndarray] = None
 
     def _shift_prefix_actions(self, action_chunk: np.ndarray, time_base: int) -> np.ndarray:
         """
@@ -157,13 +162,26 @@ class Policy(BasePolicy):
             rtc_inputs = jax.tree.map(lambda x: x, obs)
             state_ref = np.asarray(rtc_inputs["observation/state"])
 
-            # Build base pose mats from absolute state (pos + axis-angle)
-            state_left_pose_mat = dsl.pose_to_mat(state_ref[:6])
-            state_right_pose_mat = dsl.pose_to_mat(state_ref[7:13])
-            if state_left_pose_mat.ndim == 3:
-                state_left_pose_mat = state_left_pose_mat[0]
-            if state_right_pose_mat.ndim == 3:
-                state_right_pose_mat = state_right_pose_mat[0]
+            # IMPORTANT:
+            # `self._prev_actions` are relative (pos+rpy) actions conditioned on the *previous* observation/state
+            # (because training uses UmiZeroStateAndRealRelativeActions). To create a consistent absolute trajectory,
+            # we must first "de-relative" them using the *previous* base, then re-relative them to the *current* state.
+            base_state_abs = self._prev_state_abs if self._prev_state_abs is not None else state_ref
+            base_state_abs = np.asarray(base_state_abs)
+            if base_state_abs.ndim > 1:
+                base_state_abs = base_state_abs[0]
+            if state_ref.ndim > 1:
+                state_ref = state_ref[0]
+
+            # Build base pose mats from absolute state (pos + axis-angle).
+            # - `base_state_abs`: base that the stored prefix_actions were defined against.
+            # - `state_ref`: current base that the model inference should be conditioned on.
+            base_left_pose_mat = dsl.pose_to_mat(base_state_abs[:6])
+            base_right_pose_mat = dsl.pose_to_mat(base_state_abs[7:13])
+            if base_left_pose_mat.ndim == 3:
+                base_left_pose_mat = base_left_pose_mat[0]
+            if base_right_pose_mat.ndim == 3:
+                base_right_pose_mat = base_right_pose_mat[0]
 
             # Vectorized relative->absolute pose conversion for the entire prefix block
             left_rel_pos, left_rel_rpy, left_grip = prefix_actions[..., :3], prefix_actions[..., 3:6], prefix_actions[
@@ -181,8 +199,8 @@ class Policy(BasePolicy):
             right_rel_mat[..., :3, 3] = right_rel_pos
             right_rel_mat[..., 3, 3] = 1.0
 
-            base_left = np.broadcast_to(state_left_pose_mat, left_rel_mat.shape)
-            base_right = np.broadcast_to(state_right_pose_mat, right_rel_mat.shape)
+            base_left = np.broadcast_to(base_left_pose_mat, left_rel_mat.shape)
+            base_right = np.broadcast_to(base_right_pose_mat, right_rel_mat.shape)
 
             left_abs_mat = dsl.convert_pose_mat_rep(left_rel_mat, base_left, pose_rep="relative", backward=True)
             right_abs_mat = dsl.convert_pose_mat_rep(right_rel_mat, base_right, pose_rep="relative", backward=True)
@@ -196,7 +214,9 @@ class Policy(BasePolicy):
                 prefix_actions_abs = prefix_actions_abs[None, ...]
 
             rtc_inputs["actions"] = prefix_actions_abs
-            rtc_inputs["observation/state"] = prefix_actions_abs[:, time_base, :]  # keep absolute reference with batch
+            # Keep the current absolute reference with batch so the input transforms compute "real relative" actions
+            # in the same way as training (relative to the current observation/state).
+            rtc_inputs["observation/state"] = state_ref
             rtc_inputs = self._input_transform(rtc_inputs)
             prefix_actions = rtc_inputs["actions"]
             prefix_actions = self._shift_prefix_actions(prefix_actions, time_base)
@@ -268,24 +288,29 @@ class Policy(BasePolicy):
             outputs2 = self._output_transform(outputs2)
             outputs["prefix_actions"] = outputs2["actions"]
         # Plot comparison if use_rtc is True
-        if use_rtc and prefix_actions is not None and time_base != 0:
-            # Fire-and-forget plotting to avoid blocking inference
-            def _plot_async() -> None:
-                inference_plot_dir = pathlib.Path("./inference_plot")
-                inference_plot_dir.mkdir(parents=True, exist_ok=True)
-                save_path = inference_plot_dir / f"trajectory_comparison_{int(time.time() * 1e6)}_time_base_{time_base}.png"
-                self._plot_three_trajectory_comparison(
-                    prefix_actions=outputs.get("prefix_actions"),
-                    actions_rtc=outputs.get("actions"),
-                    time_base=time_base,
-                    save_path=str(save_path),
-                )
-            threading.Thread(target=_plot_async, daemon=True).start()
+        # if use_rtc and prefix_actions is not None and time_base != 0:
+        #     # Fire-and-forget plotting to avoid blocking inference
+        #     def _plot_async() -> None:
+        #         inference_plot_dir = pathlib.Path("./inference_plot")
+        #         inference_plot_dir.mkdir(parents=True, exist_ok=True)
+        #         save_path = inference_plot_dir / f"trajectory_comparison_{int(time.time() * 1e6)}_time_base_{time_base}.png"
+        #         self._plot_three_trajectory_comparison(
+        #             prefix_actions=outputs.get("prefix_actions"),
+        #             actions_rtc=outputs.get("actions"),
+        #             time_base=time_base,
+        #             save_path=str(save_path),
+        #         )
+        #     threading.Thread(target=_plot_async, daemon=True).start()
         if "actions" in outputs:
             actions_to_save = outputs["actions"]
             # print("actions_to_save:{}", actions_to_save[1][:3])
             # Ensure 2D shape (action_horizon, action_dim)
             self._prev_actions = actions_to_save.copy()
+            # Cache the absolute state that these actions were conditioned on (for RTC rebasing).
+            try:
+                self._prev_state_abs = np.asarray(obs["observation/state"]).copy()
+            except Exception:
+                self._prev_state_abs = None
 
         return outputs
 
