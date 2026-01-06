@@ -363,8 +363,14 @@ class Pi0(_model.BaseModel):
                 inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
                 c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
                 guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
+
+                claw_mask = jnp.ones_like(error)
+                claw_mask = claw_mask.at[:, 6].set(0.0)
+                claw_mask = claw_mask.at[:, 13].set(0.0)
+                masked_error = error * claw_mask
+                
                 # result = v_t - guidance_weight * pinv_correction
-                result = v_t - guidance_weight * error
+                result = v_t - guidance_weight * masked_error
                 return result
 
             return _pinv_corrected_velocity(x_t, prefix_actions)
