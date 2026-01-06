@@ -370,7 +370,7 @@ class Pi0(_model.BaseModel):
                 masked_error = error * claw_mask
                 
                 # result = v_t - guidance_weight * pinv_correction
-                result = v_t - guidance_weight * masked_error
+                result = v_t - guidance_weight * error
                 return result
 
             return _pinv_corrected_velocity(x_t, prefix_actions)
