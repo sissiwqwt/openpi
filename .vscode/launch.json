@@ -10,6 +10,7 @@
             "request": "launch",
             "program": "${file}",
             "console": "integratedTerminal",
+            "justMyCode": false,
             "env": {
                 "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.9",
                 "HF_ENDPOINT": "https://hf-mirror.com",

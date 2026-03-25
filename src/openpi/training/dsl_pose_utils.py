@@ -28,7 +28,12 @@ def pos_rot_to_pose(pos, rot):
 
 def pose_to_pos_rot(pose):
     pos = pose[...,:3]
-    rot = st.Rotation.from_rotvec(pose[...,3:])
+    if pose[...,3:].shape[-1] == 3:
+        rot = st.Rotation.from_rotvec(pose[...,3:])
+    elif pose[...,3:].shape[-1] == 4:
+        rot = st.Rotation.from_quat(pose[...,3:], scalar_first=True) # (w, x, y, z)
+    else:
+        raise ValueError(f"Invalid pose shape: {pose[...,3:].shape}")
     return pos, rot
 
 def pose_to_mat(pose):

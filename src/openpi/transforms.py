@@ -287,6 +287,43 @@ class UmiZeroStateAndRealRelativeActions(DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
+class Umi2SingleZeroStateAndRealRelativeActions(DataTransformFn):
+    """Repacks absolute state and actions into zero state and relative actions space."""
+
+    # Boolean mask for the action dimensions to be repacked into delta action space. Length
+    # can be smaller than the actual number of dimensions. If None, this transform is a no-op.
+    # See `make_bool_mask` for more details.
+    mask: Sequence[bool] | None
+
+    def array_to_pose_and_gripper(self, x):
+        if len(x.shape) == 1:
+            x = x[np.newaxis, :]
+        pos, quat, grip = x[:,:3], x[:,3:7], x[:,7:8]
+        pose = np.concatenate([pos, quat], axis=1)
+        pose_mat = dsl.pose_to_mat(pose) # pos, axis_angle -> mat
+        return pose_mat, grip
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if self.mask is None: return data
+        mask = np.asarray(self.mask)
+        dims = mask.shape[-1]
+        state = data["state"]
+        if "actions" in data:
+            state_pose_mat, state_grip = self.array_to_pose_and_gripper(state)
+            action_pose_mat, action_grip = self.array_to_pose_and_gripper(data["actions"])
+            # convert to relative poses based on the state
+            action_relative_pose_mat = dsl.convert_pose_mat_rep(action_pose_mat, state_pose_mat[0], "relative")
+            # convert rotation to rpy
+            action_relative_rpy = Rotation.from_matrix(action_relative_pose_mat[:,:3,:3]).as_euler('xyz', degrees=False)
+            action_relative_pos = action_relative_pose_mat[:,:3,3]
+            # merge actions 
+            action = np.concatenate([action_relative_pos, action_relative_rpy, action_grip], axis=1)
+            data['actions'] = action
+        data['state'] = np.zeros_like(state)
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
 class UmiTransformedStateAndRealRelativeActions(DataTransformFn):
     """Repacks absolute state and actions into zero state and relative actions space."""
 
