@@ -28,6 +28,7 @@ import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 from openpi.training.trajectory_visualizer import maybe_save_training_trajectories
 
+static_unnormalizer = None
 
 def init_logging():
     """Custom logging format for better readability."""
@@ -82,6 +83,42 @@ def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shap
     )
 
 
+def maybe_copy_reactive_expert_params(
+    state: training_utils.TrainState, *, enabled: bool
+) -> training_utils.TrainState:
+    """Optionally copy action expert (_1) params to reactive expert (_2)."""
+    if not enabled:
+        return state
+
+    model = nnx.merge(state.model_def, state.params)
+    layers = model.PaliGemma.llm.layers
+    copied = 0
+
+    for layer_name, layer_dict in layers.items():
+        if "_2" in layer_name:
+            src_name = layer_name.replace("_2", "_1")
+            if src_name in layers:
+                for param_name, param_value in layers[src_name].items():
+                    if param_name in layer_dict:
+                        layer_dict[param_name].copy_from(param_value)
+                        copied += 1
+        if "attn" in layer_name:
+            for einsum_name, einsum_dict in layer_dict.items():
+                if "_2" in einsum_name:
+                    src_einsum = einsum_name.replace("_2", "_1")
+                    if src_einsum in layer_dict:
+                        for param_name, param_value in layer_dict[src_einsum].items():
+                            if param_name in einsum_dict:
+                                einsum_dict[param_name].copy_from(param_value)
+                                copied += 1
+
+    if copied > 0:
+        logging.info("Copied %d reactive expert parameter tensors from action expert.", copied)
+    else:
+        logging.warning("Reactive expert copy enabled, but no *_2 params were found.")
+    return dataclasses.replace(state, params=nnx.state(model))
+
+
 @at.typecheck
 def init_train_state(
     config: _config.TrainConfig, init_rng: at.KeyArrayLike, mesh: jax.sharding.Mesh, *, resume: bool
@@ -133,6 +170,16 @@ def init_train_state(
 
     return train_state, state_sharding
 
+def wrap_sampled_actions(actions):
+    dict_ = {
+        "actions": actions,
+        "state": jax.tree_util.tree_map(jnp.zeros_like, actions),
+        "wrench": jax.tree_util.tree_map(jnp.zeros_like, actions[..., :6]),
+    }
+    return dict_
+
+unwrap_sampled_actions = lambda x: x["actions"][:, :, :6] if isinstance(x, dict) else x
+
 
 @at.typecheck
 def train_step(
@@ -141,7 +188,19 @@ def train_step(
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
+    
+    observation, actions = batch
     model = nnx.merge(state.model_def, state.params)
+
+    sampled_actions = model.sample_actions(
+        jax.random.key(config.seed), observation
+    )
+    global static_unnormalizer
+    sampled_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(sampled_actions)))
+    real_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(actions)))
+    all_actions = [sampled_actions, real_actions]
+    mse_error = 1e3*jnp.mean(jnp.square(sampled_actions - real_actions))
+
     model.train()
 
     @at.typecheck
@@ -221,6 +280,7 @@ def main(config: _config.TrainConfig):
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
+        num_workers=config.num_workers,
         shuffle=True,
     )
     data_iter = iter(data_loader)
@@ -235,6 +295,9 @@ def main(config: _config.TrainConfig):
     wandb.log({"camera_views": images_to_log}, step=0)
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state = maybe_copy_reactive_expert_params(
+        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+    )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
