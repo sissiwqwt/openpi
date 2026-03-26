@@ -25,6 +25,8 @@ ONLINE_REPO_ID=flexiv/blocks_100_online
 # Data cloud settings
 DATACLOUD_ENDPOINT=http://8.153.94.10:8080
 DAGGER_IDENTIFIER=blocks_100_dagger_debug
+# Local LeRobot support added by zimo wen. Each immediate child is scanned as one dataset source.
+LOCAL_LEROBOT_DATA_ROOT=""
 
 # Robot configuration
 ROBOT_TYPE=single_iphone_flexiv
@@ -75,6 +77,7 @@ CUDA_VISIBLE_DEVICES=${USED_GPUS} python scripts/train_online_dagger.py \
     --datacloud-endpoint=${DATACLOUD_ENDPOINT} \
     --identifier=${DAGGER_IDENTIFIER} \
     --fetch-interval=${FETCH_INTERVAL} \
+    --local-lerobot-data-root=${LOCAL_LEROBOT_DATA_ROOT} \
     \
     `# === Robot configuration ===` \
     --robot-type=${ROBOT_TYPE} \

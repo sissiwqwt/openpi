@@ -1,7 +1,7 @@
 """
 Online data fetcher for fetching new episodes from cloud storage.
 
-Author: Wendi Chen
+Author: Wendi Chen, zimo wen
 """
 import os
 import sys
@@ -12,16 +12,12 @@ import logging
 import tarfile
 import tempfile
 from collections import deque
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import lz4.frame
 import numpy as np
 import requests
-import zarr
-
-from preprocess_data.iphone_zarr_to_lerobot import convert_episode_to_lerobot_format
-from preprocess_data.umi_utils import ActionType, convert_data_to_zarr
-
+from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
 class AdaptiveSampler:
     """
@@ -104,8 +100,14 @@ class AdaptiveSampler:
 
 class OnlineDataFetcher:
     """
-    Fetches new episodes from cloud storage and converts them to LeRobot-compatible format.
-    Uses convert_data_to_zarr for data processing, similar to umi_base implementation.
+    Fetches new episodes from cloud storage and/or local LeRobot datasets.
+
+    Cloud recordings are downloaded and converted via convert_data_to_zarr.
+    Local datasets are expected to be immediate subdirectories under
+    ``local_lerobot_data_root`` and are loaded directly as LeRobot datasets.
+
+    Local LeRobot directory scanning was added by zimo wen to support
+    online data ingestion without the datacloud service.
     """
 
     def __init__(
@@ -113,6 +115,7 @@ class OnlineDataFetcher:
         datacloud_endpoint: str,
         identifier: str,
         query_filter: Optional[dict] = None,
+        local_lerobot_data_root: str = "",
         robot_type: str = "single_iphone_flexiv",
         fps: int = 10,
         task_description: str = "",
@@ -130,6 +133,9 @@ class OnlineDataFetcher:
         self.datacloud_endpoint = datacloud_endpoint
         self.identifier = identifier
         self.query_filter = query_filter or {}
+        self.local_lerobot_data_root = (
+            Path(local_lerobot_data_root).expanduser().resolve() if local_lerobot_data_root else None
+        )
         self.robot_type = robot_type
         self.fps = fps
         self.task_description = task_description
@@ -137,7 +143,8 @@ class OnlineDataFetcher:
 
         # convert_data_to_zarr parameters
         self.use_absolute_action = use_absolute_action
-        self.action_type = ActionType[action_type]
+        # Keep the enum lookup lazy so local-only mode does not require cloud conversion deps.
+        self.action_type = action_type
         self.temporal_downsample_ratio = temporal_downsample_ratio
         self.use_dino = use_dino
         self.episode_clip_head_seconds = episode_clip_head_seconds
@@ -146,6 +153,7 @@ class OnlineDataFetcher:
         self.gripper_width_scale = gripper_width_scale
 
         self._fetched_uuids: set = set()
+        self._processed_local_datasets: set[str] = set()
 
     def _default_features(self) -> Dict[str, Dict]:
         if self.robot_type == "single_iphone_flexiv":
@@ -164,10 +172,28 @@ class OnlineDataFetcher:
 
     def fetch_new_episodes(self) -> Optional[List[Dict[str, np.ndarray]]]:
         """
-        Fetch new episodes from cloud storage that haven't been fetched yet.
+        Fetch new episodes from all configured online data sources.
+
         Returns list of episode data dicts or None if no new data.
         Each episode dict contains arrays for each feature key with shape (T, ...).
         """
+        episodes_data = []
+
+        cloud_episodes = self._fetch_new_cloud_episodes()
+        if cloud_episodes:
+            episodes_data.extend(cloud_episodes)
+
+        local_episodes = self._fetch_new_local_episodes()
+        if local_episodes:
+            episodes_data.extend(local_episodes)
+
+        return episodes_data or None
+
+    def _fetch_new_cloud_episodes(self) -> Optional[List[Dict[str, np.ndarray]]]:
+        """Fetch new episodes from datacloud if cloud fetching is configured."""
+        if not self.datacloud_endpoint or not self.identifier:
+            return None
+
         try:
             list_recordings_request = {
                 "identifier": self.identifier,
@@ -207,12 +233,107 @@ class OnlineDataFetcher:
             logging.error(f"Error fetching new episodes: {e}")
             return None
 
+    def _fetch_new_local_episodes(self) -> Optional[List[Dict[str, np.ndarray]]]:
+        """Scan a local directory for newly added LeRobot datasets."""
+        if self.local_lerobot_data_root is None:
+            return None
+        if not self.local_lerobot_data_root.exists():
+            logging.warning(f"Local LeRobot data root does not exist: {self.local_lerobot_data_root}")
+            return None
+        if not self.local_lerobot_data_root.is_dir():
+            logging.warning(f"Local LeRobot data root is not a directory: {self.local_lerobot_data_root}")
+            return None
+
+        episodes_data: list[dict[str, np.ndarray]] = []
+        # Each immediate child directory is treated as one LeRobot dataset source.
+        for dataset_root in sorted(self.local_lerobot_data_root.iterdir()):
+            if not dataset_root.is_dir():
+                continue
+            dataset_key = str(dataset_root.resolve())
+            if dataset_key in self._processed_local_datasets:
+                continue
+            if not self._is_lerobot_dataset_dir(dataset_root):
+                continue
+
+            dataset_episodes = self._load_local_lerobot_dataset(dataset_root)
+            if dataset_episodes:
+                episodes_data.extend(dataset_episodes)
+                self._processed_local_datasets.add(dataset_key)
+
+        if episodes_data:
+            logging.info(
+                f"Loaded {len(episodes_data)} episodes from local LeRobot datasets under {self.local_lerobot_data_root}"
+            )
+            return episodes_data
+
+        return None
+
+    def _is_lerobot_dataset_dir(self, dataset_root: Path) -> bool:
+        return (dataset_root / "meta").is_dir() and (dataset_root / "data").is_dir()
+
+    def _load_local_lerobot_dataset(self, dataset_root: Path) -> Optional[List[Dict[str, np.ndarray]]]:
+        """Load a local LeRobot dataset and convert it to per-episode arrays."""
+        try:
+            dataset = LeRobotDataset(dataset_root.name, root=dataset_root)
+            if len(dataset) == 0:
+                logging.warning(f"Local LeRobot dataset is empty: {dataset_root}")
+                return None
+
+            feature_keys = [feature for feature in self.features if feature in dataset.meta.features]
+            if not feature_keys:
+                logging.warning(f"No matching features found in local LeRobot dataset: {dataset_root}")
+                return None
+
+            episodes: list[dict[str, np.ndarray]] = []
+            current_episode_idx: int | None = None
+            current_task = ""
+            feature_buffers: dict[str, list[np.ndarray]] = {feature: [] for feature in feature_keys}
+
+            for idx in range(len(dataset)):
+                item = dataset[idx]
+                episode_idx = int(np.asarray(item["episode_index"]).item())
+
+                if current_episode_idx is None:
+                    current_episode_idx = episode_idx
+                    current_task = item.get("task", "")
+                elif episode_idx != current_episode_idx:
+                    episodes.append(self._finalize_local_episode(feature_buffers, current_task))
+                    current_episode_idx = episode_idx
+                    current_task = item.get("task", "")
+                    feature_buffers = {feature: [] for feature in feature_keys}
+
+                for feature in feature_keys:
+                    feature_buffers[feature].append(np.asarray(item[feature]))
+
+            episodes.append(self._finalize_local_episode(feature_buffers, current_task))
+            logging.info(f"Loaded {len(episodes)} episodes from local LeRobot dataset {dataset_root}")
+            return episodes
+        except Exception as e:
+            logging.error(f"Error loading local LeRobot dataset {dataset_root}: {e}")
+            import traceback
+
+            logging.error(traceback.format_exc())
+            return None
+
+    def _finalize_local_episode(
+        self, feature_buffers: Dict[str, List[np.ndarray]], task: str
+    ) -> Dict[str, np.ndarray]:
+        episode_data = {
+            feature: np.stack(frames, axis=0)
+            for feature, frames in feature_buffers.items()
+            if frames
+        }
+        episode_data["task"] = task
+        return episode_data
+
     def _download_and_process(self, uuids: List[str]) -> Optional[List[Dict[str, np.ndarray]]]:
         """Download and process episodes into LeRobot-compatible format using convert_data_to_zarr."""
         with tempfile.TemporaryDirectory() as temp_dir:
             filename = os.path.join(temp_dir, "downloaded_records.tar.lz4")
 
             try:
+                from preprocess_data.umi_utils import ActionType, convert_data_to_zarr
+
                 data_request = {
                     "identifier": self.identifier,
                     "uuids": uuids,
@@ -247,6 +368,8 @@ class OnlineDataFetcher:
                 extract_dir = os.path.join(temp_dir, "downloaded_records")
                 os.makedirs(extract_dir, exist_ok=True)
 
+                import lz4.frame
+
                 with lz4.frame.open(filename, "rb") as lz4_file:
                     with tarfile.open(fileobj=lz4_file, mode="r|") as tar:
                         tar.extractall(path=extract_dir)
@@ -258,7 +381,7 @@ class OnlineDataFetcher:
                     output_dir=zarr_output_dir,
                     temporal_downsample_ratio=self.temporal_downsample_ratio,
                     use_absolute_action=self.use_absolute_action,
-                    action_type=self.action_type,
+                    action_type=ActionType[self.action_type],
                     use_dino=self.use_dino,
                     episode_clip_head_seconds=self.episode_clip_head_seconds,
                     episode_clip_tail_seconds=self.episode_clip_tail_seconds,
@@ -281,6 +404,9 @@ class OnlineDataFetcher:
     def _load_zarr_to_episodes(self, zarr_path: str) -> Optional[List[Dict[str, np.ndarray]]]:
         """Load zarr data and convert to list of episode dicts in LeRobot format."""
         try:
+            import zarr
+            from preprocess_data.iphone_zarr_to_lerobot import convert_episode_to_lerobot_format
+
             src_root = zarr.group(zarr_path)
 
             # Load meta data

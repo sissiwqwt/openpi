@@ -667,7 +667,7 @@ class HybridDataset(Dataset):
                 frame_dict = {}
                 for feat in self._features:
                     if feat in episode_data:
-                        frame_dict[feat] = episode_data[feat][step]
+                        frame_dict[feat] = self._prepare_feature_value_for_storage(feat, episode_data[feat][step])
                 frame_dict["task"] = task or episode_data.get("task", "")
                 self._online_dataset.add_frame(frame_dict)
 
@@ -682,6 +682,35 @@ class HybridDataset(Dataset):
         )
 
         logging.info(f"Online dataset updated: {self._online_episodes_count} episodes, {len(self._online_dataset)} samples")
+
+    def _prepare_feature_value_for_storage(self, feature_name: str, value: np.ndarray) -> np.ndarray:
+        """Normalize feature layout before writing a new online frame.
+
+        Local LeRobot datasets are read back as channel-first tensors by `LeRobotDataset.__getitem__`,
+        but `LeRobotDataset.add_frame` expects raw image arrays to follow the feature metadata layout.
+        For the common `(height, width, channel)` metadata used in our datasets, convert `CHW -> HWC`
+        before appending to the online dataset.
+        """
+        array = np.asarray(value)
+        feature = self._features.get(feature_name, {})
+        if feature.get("dtype") not in {"image", "video"} or array.ndim != 3:
+            return array
+
+        expected_shape = tuple(feature.get("shape", ()))
+        feature_names = tuple(feature.get("names", ()))
+        if len(expected_shape) != 3 or len(feature_names) != 3:
+            return array
+
+        if feature_names[-1] in {"channel", "channels"}:
+            expected_chw = (expected_shape[2], expected_shape[0], expected_shape[1])
+            if array.shape == expected_chw:
+                return np.ascontiguousarray(np.transpose(array, (1, 2, 0)))
+        elif feature_names[0] in {"channel", "channels"}:
+            expected_hwc = (expected_shape[1], expected_shape[2], expected_shape[0])
+            if array.shape == expected_hwc:
+                return np.ascontiguousarray(np.transpose(array, (2, 0, 1)))
+
+        return array
 
     @property
     def offline_len(self) -> int:

@@ -805,6 +805,8 @@ class OnlineDaggerTrainConfig:
     query_filter: dict = dataclasses.field(default_factory=dict)
     # Fetch new data every N training steps
     fetch_interval: int = 1
+    # Local LeRobot support added by zimo wen: each immediate child is treated as one dataset source.
+    local_lerobot_data_root: str = ""
 
     # Online LeRobot dataset repo id
     online_repo_id: str = ""
@@ -851,7 +853,8 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
         ),
-        batch_size=64,
+        batch_size=16,
+        fsdp_devices=8,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,

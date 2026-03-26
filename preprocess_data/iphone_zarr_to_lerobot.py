@@ -133,18 +133,21 @@ class Converter:
             self.features[k]["shape"] = tuple(self.features[k]["shape"])
 
     def read_dataset(self, dataset_path):
-        src_root = zarr.group(dataset_path)
+        src_root = zarr.open_group(dataset_path, mode="r")
         meta = dict()
-        for key, value in src_root['meta'].items():
+        meta_group = src_root["meta"]
+        for key in meta_group.keys():
+            value = meta_group[key]
             if len(value.shape) == 0:
-                meta[key] = np.array(value)
+                meta[key] = np.asarray(value[()])
             else:
                 meta[key] = value[:]
 
-        keys = src_root['data'].keys()
+        data_group = src_root["data"]
+        keys = data_group.keys()
         data = dict()
         for key in keys:
-            arr = src_root['data'][key]
+            arr = data_group[key]
             data[key] = arr[:]
 
         replay_buffer = ReplayBuffer(meta, data)

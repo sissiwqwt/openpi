@@ -4,7 +4,7 @@ Online DAgger training script for OpenPi.
 This script implements online DAgger training with adaptive sampling between
 offline and online data, fetching new episodes from a data cloud service.
 
-Author: Wendi Chen
+Author: Wendi Chen, zimo wen
 """
 import os
 import sys
@@ -348,6 +348,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
         datacloud_endpoint=online_config.datacloud_endpoint,
         identifier=online_config.identifier,
         query_filter=online_config.query_filter,
+        local_lerobot_data_root=online_config.local_lerobot_data_root,
         robot_type=online_config.robot_type,
         fps=online_config.fps,
         task_description=online_config.task_description,
@@ -399,6 +400,13 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
     infos = []
     hybrid_dataset = data_loader.dataset
+    last_batch_online_samples = 0
+    last_batch_offline_samples = 0
+    last_batch_online_ratio = 0.0
+    log_online_samples = 0
+    log_online_batches = 0
+    total_sampled_online_samples = 0
+    total_sampled_online_batches = 0
 
     for step in pbar:
         # Fetch new episodes periodically
@@ -418,8 +426,16 @@ def main(args: _config.OnlineDaggerTrainConfig):
             is_online_np = np.array(jax.device_get(is_online))
 
             # Update sampler with average losses
-            n_online = np.sum(is_online_np)
-            n_offline = len(is_online_np) - n_online
+            n_online = int(np.sum(is_online_np))
+            n_offline = int(len(is_online_np) - n_online)
+            last_batch_online_samples = n_online
+            last_batch_offline_samples = n_offline
+            last_batch_online_ratio = float(n_online / len(is_online_np)) if len(is_online_np) > 0 else 0.0
+            log_online_samples += n_online
+            total_sampled_online_samples += n_online
+            if n_online > 0:
+                log_online_batches += 1
+                total_sampled_online_batches += 1
 
             if n_online > 0:
                 hybrid_dataset.adaptive_sampler.add_loss(loss_value, is_online=True)
@@ -445,6 +461,13 @@ def main(args: _config.OnlineDaggerTrainConfig):
                     "online_samples": hybrid_dataset.online_len,
                     "offline_samples": hybrid_dataset.offline_len,
                     "fetched_episodes": data_fetcher.fetched_count,
+                    "last_batch_online_samples": last_batch_online_samples,
+                    "last_batch_offline_samples": last_batch_offline_samples,
+                    "last_batch_online_ratio": last_batch_online_ratio,
+                    "log_online_samples": log_online_samples,
+                    "log_online_batches": log_online_batches,
+                    "total_sampled_online_samples": total_sampled_online_samples,
+                    "total_sampled_online_batches": total_sampled_online_batches,
                 }
             )
 
@@ -452,6 +475,8 @@ def main(args: _config.OnlineDaggerTrainConfig):
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
             infos = []
+            log_online_samples = 0
+            log_online_batches = 0
 
         # Get next batch
         batch_with_flags = next(data_iter)

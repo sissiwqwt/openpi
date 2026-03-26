@@ -1,5 +1,5 @@
 data:
-  - "data/towelv10_200/replay_buffer.zarr"
+  - "/mnt/data/users/wendi/openpi/data/towel_100/replay_buffer.zarr"
 task:
   - "Fold the towel twice into a triangle."
 features:
