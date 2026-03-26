@@ -1,0 +1,740 @@
+"""
+Incrementally convert NEDF2 Flexiv TDK episodes into per-episode LeRobot datasets.
+
+Each source episode is processed only after a `.done` marker appears. Converted output
+is written into one dataset directory per episode under the chosen output root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shutil
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from nedf2_to_lerobot_offline_flexiv_tdk import (
+    HF_LEROBOT_HOME,
+    LeRobotDataset,
+    NEDF2EpisodeAnomalyDetector,
+    add_aligned_frames_to_dataset,
+    build_dataset_features,
+    build_feature_stream_specs,
+    infer_robot_type,
+    load_episode_with_timestamps,
+    log_control_flag_filter_summary,
+    normalize_features,
+    parse_episode_index,
+    prepare_template,
+    resolve_dataset_output_path,
+    select_reference_image_feature,
+)
+import yaml
+
+# Configure logger
+import sys
+sys.path.append(str(Path(__file__).parent.parent))
+try:
+    from utils.logger_config import logger
+except Exception:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
+    logger = logging.getLogger(__name__)
+
+
+STATE_VERSION = 1
+DEFAULT_STATE_FILE_NAME = "nedf_incremental_state.json"
+EPISODE_DONE_MARKER_NAME = ".done"
+DEFAULT_CONFIG_PATH = Path("preprocess_data/configs/flexiv_tdk_test.yaml")
+DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_incremental")
+DEFAULT_SOURCE_DIR = Path("dataset_nedf2")
+DEFAULT_OUTPUT_PATH = Path("dataset_lerobot")
+
+@dataclass(frozen=True)
+class EpisodeSignature:
+    file_count: int
+    total_size_bytes: int
+    max_mtime_ns: int
+
+
+@dataclass(frozen=True)
+class ScanDecision:
+    ready: bool
+    reason: str
+    signature: EpisodeSignature | None
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    saved_frames: int
+    task: str
+    episode_dir: Path
+    stage_timings: "EpisodeStageTimings"
+
+
+@dataclass
+class EpisodeStageTimings:
+    load_episode_data_s: float = 0.0
+    anomaly_detection_s: float = 0.0
+    align_and_package_frames_s: float = 0.0
+    save_episode_s: float = 0.0
+    cleanup_after_failure_s: float = 0.0
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "load_episode_data_s": self.load_episode_data_s,
+            "anomaly_detection_s": self.anomaly_detection_s,
+            "align_and_package_frames_s": self.align_and_package_frames_s,
+            "save_episode_s": self.save_episode_s,
+            "cleanup_after_failure_s": self.cleanup_after_failure_s,
+        }
+
+
+class EpisodeProcessingError(RuntimeError):
+    def __init__(self, message: str, stage_timings: EpisodeStageTimings) -> None:
+        super().__init__(message)
+        self.stage_timings = stage_timings
+
+
+def format_episode_stage_timings(stage_timings: EpisodeStageTimings) -> str:
+    values = [
+        f"{name}={duration:.3f}s"
+        for name, duration in stage_timings.to_dict().items()
+        if duration > 0.0
+    ]
+    return ", ".join(values) if values else "no timings recorded"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def compute_episode_signature(episode_dir: Path) -> EpisodeSignature:
+    file_count = 0
+    total_size_bytes = 0
+    max_mtime_ns = 0
+
+    for file_path in sorted(episode_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        stat = file_path.stat()
+        file_count += 1
+        total_size_bytes += stat.st_size
+        max_mtime_ns = max(max_mtime_ns, stat.st_mtime_ns)
+
+    return EpisodeSignature(file_count, total_size_bytes, max_mtime_ns)
+
+
+def required_episode_files(episode_dir: Path) -> list[Path]:
+    return [
+        episode_dir / "metadata.json",
+        episode_dir / "timestamps.json",
+        episode_dir / "data" / "mcap_index.json",
+    ]
+
+
+def episode_done_marker_path(episode_dir: Path) -> Path:
+    return episode_dir / EPISODE_DONE_MARKER_NAME
+
+
+def write_done_marker(directory: Path) -> Path:
+    marker_path = directory / EPISODE_DONE_MARKER_NAME
+    marker_path.write_text("", encoding="utf-8")
+    return marker_path
+
+
+def is_episode_structurally_complete(episode_dir: Path) -> tuple[bool, str]:
+    if not episode_done_marker_path(episode_dir).exists():
+        return False, f"waiting for {EPISODE_DONE_MARKER_NAME} marker"
+
+    missing = [
+        str(path.relative_to(episode_dir))
+        for path in required_episode_files(episode_dir)
+        if not path.exists()
+    ]
+    if missing:
+        return False, f"missing required files: {', '.join(missing)}"
+
+    if not any((episode_dir / "data").glob("*.mcap")):
+        return False, "no .mcap files found"
+
+    return True, "complete"
+
+
+def signatures_match(previous_signature: dict[str, Any] | None, current_signature: EpisodeSignature) -> bool:
+    if previous_signature is None:
+        return False
+    return previous_signature == asdict(current_signature)
+
+
+def decide_episode_readiness(
+    episode_dir: Path,
+    previous_entry: dict[str, Any] | None,
+) -> ScanDecision:
+    complete, reason = is_episode_structurally_complete(episode_dir)
+    if not complete:
+        return ScanDecision(False, reason, None)
+
+    signature = compute_episode_signature(episode_dir)
+    if previous_entry and previous_entry.get("status") == "converted":
+        return ScanDecision(False, "already converted", signature)
+
+    if previous_entry and previous_entry.get("status") == "failed" and signatures_match(
+        previous_entry.get("signature"),
+        signature,
+    ):
+        return ScanDecision(False, "failed and unchanged", signature)
+
+    return ScanDecision(True, "ready", signature)
+
+
+def validate_output_root(output_path: Path, state_file_name: str) -> Path:
+    if not output_path.exists():
+        return output_path / state_file_name
+
+    if output_path.is_file():
+        raise ValueError(f"Output path must be a directory: {output_path}")
+
+    info_path = output_path / "meta" / "info.json"
+    if info_path.exists():
+        raise ValueError(
+            f"Output path {output_path} is a single LeRobot dataset root; "
+            "incremental mode expects a parent directory for per-episode datasets"
+        )
+
+    state_path = output_path / state_file_name
+    if state_path.exists():
+        return state_path
+
+    if any(True for _ in output_path.iterdir()):
+        raise ValueError(
+            f"Output path {output_path} already contains data but is missing {state_file_name}"
+        )
+
+    return state_path
+
+
+def select_data_template(config_data: dict[str, Any], data_key: str | None) -> tuple[str, dict[str, Any]]:
+    data_section = config_data.get("data")
+    if not isinstance(data_section, dict) or not data_section:
+        raise ValueError("Config must contain a non-empty 'data' section")
+
+    if data_key is not None:
+        if data_key not in data_section:
+            raise ValueError(f"data_key '{data_key}' not found in config")
+        return data_key, data_section[data_key]
+
+    if len(data_section) != 1:
+        raise ValueError("Config contains multiple data templates; please provide --data-key")
+
+    selected_key = next(iter(data_section))
+    return selected_key, data_section[selected_key]
+
+
+class IncrementalStateStore:
+    def __init__(
+        self,
+        *,
+        path: Path,
+        repo_name: str,
+        source_dir: Path,
+        config_path: Path,
+        data_key: str,
+    ) -> None:
+        self.path = path
+        self.payload = {
+            "version": STATE_VERSION,
+            "repo_name": repo_name,
+            "source_dir": str(source_dir.resolve()),
+            "config_path": str(config_path.resolve()),
+            "data_key": data_key,
+            "episodes": {},
+            "last_scan_at": None,
+        }
+        if self.path.exists():
+            self._load()
+
+    def _load(self) -> None:
+        loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        if loaded.get("version") != STATE_VERSION:
+            raise ValueError(f"Unsupported state version in {self.path}")
+
+        for key in ("repo_name", "source_dir", "config_path", "data_key"):
+            if loaded.get(key) != self.payload[key]:
+                raise ValueError(f"State file {self.path} does not match current {key}")
+        self.payload = loaded
+
+    def maybe_persist(self) -> None:
+        self.payload["last_scan_at"] = utc_now_iso()
+        atomic_write_json(self.path, self.payload)
+
+    def get_episode(self, episode_name: str) -> dict[str, Any] | None:
+        return self.payload["episodes"].get(episode_name)
+
+    def update_episode(self, episode_name: str, **fields: Any) -> None:
+        record = dict(self.payload["episodes"].get(episode_name, {}))
+        record.update(fields)
+        record["updated_at"] = utc_now_iso()
+        self.payload["episodes"][episode_name] = record
+        self.maybe_persist()
+
+
+class DatasetManager:
+    def __init__(
+        self,
+        *,
+        repo_id: str,
+        output_path: Path,
+        dataset_features: dict[str, Any],
+        fps: int,
+        robot_type: str,
+    ) -> None:
+        self.repo_id = repo_id
+        self.output_path = output_path
+        self.dataset_features = dataset_features
+        self.fps = fps
+        self.robot_type = robot_type
+        self.dataset: LeRobotDataset | None = None
+        self.current_episode_name: str | None = None
+
+    def dataset_root_for_episode(self, episode_name: str) -> Path:
+        return self.output_path / episode_name
+
+    def _read_total_episodes(self, info_path: Path) -> int | None:
+        if not info_path.exists():
+            return None
+        payload = json.loads(info_path.read_text(encoding="utf-8"))
+        return int(payload.get("total_episodes", 0))
+
+    def get_existing_episode_count(self, episode_name: str) -> int | None:
+        return self._read_total_episodes(self.dataset_root_for_episode(episode_name) / "meta" / "info.json")
+
+    def ensure_open(self, episode_name: str) -> LeRobotDataset:
+        if self.dataset is not None and self.current_episode_name == episode_name:
+            return self.dataset
+
+        if self.dataset is not None and self.current_episode_name != episode_name:
+            self.finalize_and_close()
+
+        dataset_root = self.dataset_root_for_episode(episode_name)
+        info_path = dataset_root / "meta" / "info.json"
+
+        if info_path.exists():
+            total_episodes = self._read_total_episodes(info_path)
+            if total_episodes and total_episodes > 0:
+                self.dataset = LeRobotDataset(repo_id=self.repo_id, root=dataset_root)
+                self.current_episode_name = episode_name
+                return self.dataset
+            shutil.rmtree(dataset_root)
+
+        dataset_root.parent.mkdir(parents=True, exist_ok=True)
+        if dataset_root.exists():
+            if dataset_root.is_file():
+                raise ValueError(f"Output path must be a directory: {dataset_root}")
+            if any(True for _ in dataset_root.iterdir()):
+                raise ValueError(f"Output path exists but is not a clean dataset root: {dataset_root}")
+            dataset_root.rmdir()
+
+        self.dataset = LeRobotDataset.create(
+            repo_id=self.repo_id,
+            root=dataset_root,
+            robot_type=self.robot_type,
+            fps=self.fps,
+            features=self.dataset_features,
+            use_videos=True,
+            image_writer_threads=10,
+            image_writer_processes=5,
+        )
+        self.current_episode_name = episode_name
+        return self.dataset
+
+    def clear_episode_buffer(self) -> None:
+        if self.dataset is None:
+            return
+        try:
+            self.dataset.clear_episode_buffer()
+        except Exception:
+            logger.exception("Failed to clear dataset episode buffer")
+
+    def finalize_and_close(self) -> None:
+        if self.dataset is None:
+            return
+        finalize = getattr(self.dataset, "finalize", None)
+        if callable(finalize):
+            finalize()
+        self.dataset = None
+        self.current_episode_name = None
+
+
+class IncrementalConverter:
+    def __init__(
+        self,
+        *,
+        config_data: dict[str, Any],
+        config_path: Path,
+        repo_id: str,
+        output_path: Path,
+        source_dir: Path,
+        data_key: str,
+        fps: int,
+        robot_type: str | None,
+        max_time_diff_ms: float,
+        state_file_name: str,
+        poll_interval: float,
+        enable_anomaly_detection: bool,
+    ) -> None:
+        self.config_data = config_data
+        self.config_path = config_path
+        self.repo_id = repo_id
+        self.output_path = output_path
+        self.source_dir = source_dir
+        self.data_key = data_key
+        self.fps = fps
+        self.max_time_diff_ms = max_time_diff_ms
+        self.poll_interval = poll_interval
+        self.enable_anomaly_detection = enable_anomaly_detection
+        self.features = normalize_features(self.config_data["features"])
+        self.dataset_features = build_dataset_features(self.features)
+        self.robot_type = robot_type or infer_robot_type(self.features)
+        self.anomaly_detection_config = self.config_data.get("anomaly_detection", {})
+
+        template = prepare_template(self.config_data["data"][self.data_key], self.features)
+        self.template = template
+        self.feature_specs = build_feature_stream_specs(
+            self.features,
+            template["feat"],
+            template["latency"],
+            template["slices"],
+            template["feature_builders"],
+        )
+
+        self.state_path = validate_output_root(self.output_path, state_file_name)
+        self.state = IncrementalStateStore(
+            path=self.state_path,
+            repo_name=self.repo_id,
+            source_dir=self.source_dir,
+            config_path=self.config_path,
+            data_key=self.data_key,
+        )
+        self.dataset_manager = DatasetManager(
+            repo_id=self.repo_id,
+            output_path=self.output_path,
+            dataset_features=self.dataset_features,
+            fps=self.fps,
+            robot_type=self.robot_type,
+        )
+
+    def process_episode(self, episode_dir: Path, dataset: LeRobotDataset) -> ConversionResult:
+        stage_timings = EpisodeStageTimings()
+        task = str(self.template["task"])
+        try:
+            stage_started_at = time.perf_counter()
+            data_dict, timestamp_dict = load_episode_with_timestamps(episode_dir, self.feature_specs)
+            stage_timings.load_episode_data_s = time.perf_counter() - stage_started_at
+            if not data_dict or not timestamp_dict:
+                raise ValueError(f"No valid NEDF2 data found in {episode_dir}")
+
+            if self.enable_anomaly_detection:
+                stage_started_at = time.perf_counter()
+                detector = NEDF2EpisodeAnomalyDetector(
+                    episode_idx=dataset.meta.total_episodes,
+                    episode_path=episode_dir,
+                    data_dict=data_dict,
+                    timestamp_dict=timestamp_dict,
+                    feat=self.template["feat"],
+                    config=self.anomaly_detection_config,
+                    feature_specs=self.feature_specs,
+                )
+                anomalies, has_errors = detector.run_all_detections()
+                stage_timings.anomaly_detection_s = time.perf_counter() - stage_started_at
+                if anomalies:
+                    logger.info(detector.get_summary())
+                    for anomaly in anomalies:
+                        log_fn = logger.error if anomaly["severity"] == "error" else logger.warning
+                        log_fn("  %s", anomaly["message"])
+                if has_errors:
+                    raise ValueError(
+                        "; ".join(a["message"] for a in anomalies if a["severity"] == "error")
+                    )
+
+            reference_spec = select_reference_image_feature(self.feature_specs, timestamp_dict)
+            reference_timestamps = timestamp_dict[reference_spec.device_key]
+            max_time_diff_s = self.max_time_diff_ms / 1000.0
+
+            stage_started_at = time.perf_counter()
+            frame_stats = add_aligned_frames_to_dataset(
+                dataset,
+                task=task,
+                reference_timestamps=reference_timestamps,
+                feature_specs=self.feature_specs,
+                data_dict=data_dict,
+                timestamp_dict=timestamp_dict,
+                max_time_diff_s=max_time_diff_s,
+                drop_control_flag_zero_frames=self.template["drop_control_flag_zero_frames"],
+            )
+            stage_timings.align_and_package_frames_s = time.perf_counter() - stage_started_at
+            log_control_flag_filter_summary(
+                episode_dir.name,
+                frame_stats,
+                filter_enabled=self.template["drop_control_flag_zero_frames"],
+            )
+
+            if frame_stats.saved_frames == 0:
+                raise ValueError(f"No aligned frames produced for {episode_dir}")
+
+            stage_started_at = time.perf_counter()
+            dataset.save_episode()
+            stage_timings.save_episode_s = time.perf_counter() - stage_started_at
+
+            return ConversionResult(
+                saved_frames=frame_stats.saved_frames,
+                task=task,
+                episode_dir=episode_dir,
+                stage_timings=stage_timings,
+            )
+        except Exception as exc:
+            raise EpisodeProcessingError(str(exc), stage_timings) from exc
+
+    def discover_episode_dirs(self) -> list[Path]:
+        if not self.source_dir.exists():
+            return []
+        episode_dirs = [path for path in self.source_dir.glob("episode_*") if path.is_dir()]
+        return sorted(episode_dirs, key=parse_episode_index)
+
+    def _record_deferred(self, episode_dir: Path, decision: ScanDecision) -> None:
+        payload: dict[str, Any] = {"status": "deferred", "reason": decision.reason}
+        if decision.signature is not None:
+            payload["signature"] = asdict(decision.signature)
+        self.state.update_episode(episode_dir.name, **payload)
+
+    def _record_failure(
+        self,
+        episode_dir: Path,
+        signature: EpisodeSignature,
+        error_message: str,
+        processing_duration_s: float | None,
+        stage_timings: EpisodeStageTimings | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "status": "failed",
+            "signature": asdict(signature),
+            "error_message": error_message,
+        }
+        if processing_duration_s is not None:
+            payload["processing_duration_seconds"] = processing_duration_s
+        if stage_timings is not None:
+            payload["stage_timings_seconds"] = stage_timings.to_dict()
+        self.state.update_episode(episode_dir.name, **payload)
+
+    def _record_success(
+        self,
+        episode_dir: Path,
+        signature: EpisodeSignature,
+        dataset_episode_index: int,
+        saved_frames: int,
+        processing_duration_s: float | None,
+        stage_timings: EpisodeStageTimings | None = None,
+    ) -> None:
+        dataset_root = self.dataset_manager.dataset_root_for_episode(episode_dir.name)
+        payload: dict[str, Any] = {
+            "status": "converted",
+            "signature": asdict(signature),
+            "dataset_episode_index": dataset_episode_index,
+            "converted_frames": saved_frames,
+            "converted_at": utc_now_iso(),
+            "dataset_path": str(dataset_root),
+            "error_message": None,
+        }
+        if processing_duration_s is not None:
+            payload["processing_duration_seconds"] = processing_duration_s
+        if stage_timings is not None:
+            payload["stage_timings_seconds"] = stage_timings.to_dict()
+        self.state.update_episode(episode_dir.name, **payload)
+
+    def _mark_output_dataset_done(self, episode_dir: Path) -> Path:
+        return write_done_marker(self.dataset_manager.dataset_root_for_episode(episode_dir.name))
+
+    def process_ready_episode(self, episode_dir: Path, signature: EpisodeSignature) -> bool:
+        existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
+        if existing_episode_count is not None and existing_episode_count > 0:
+            self._record_success(
+                episode_dir=episode_dir,
+                signature=signature,
+                dataset_episode_index=max(0, existing_episode_count - 1),
+                saved_frames=0,
+                processing_duration_s=0.0,
+            )
+            self._mark_output_dataset_done(episode_dir)
+            return True
+
+        dataset = self.dataset_manager.ensure_open(episode_dir.name)
+        dataset_episode_index = dataset.meta.total_episodes
+        started_at = time.perf_counter()
+
+        try:
+            result = self.process_episode(episode_dir, dataset)
+            processing_duration_s = time.perf_counter() - started_at
+            self._record_success(
+                episode_dir=episode_dir,
+                signature=signature,
+                dataset_episode_index=dataset_episode_index,
+                saved_frames=result.saved_frames,
+                processing_duration_s=processing_duration_s,
+                stage_timings=result.stage_timings,
+            )
+            self._mark_output_dataset_done(episode_dir)
+            logger.info(
+                "Episode %s converted: %d frames, %s",
+                episode_dir.name,
+                result.saved_frames,
+                format_episode_stage_timings(result.stage_timings),
+            )
+            return True
+        except EpisodeProcessingError as exc:
+            stage_timings = exc.stage_timings
+            cleanup_started_at = time.perf_counter()
+            self.dataset_manager.clear_episode_buffer()
+            self.dataset_manager.finalize_and_close()
+            stage_timings.cleanup_after_failure_s = time.perf_counter() - cleanup_started_at
+            processing_duration_s = time.perf_counter() - started_at
+            self._record_failure(
+                episode_dir=episode_dir,
+                signature=signature,
+                error_message=str(exc),
+                processing_duration_s=processing_duration_s,
+                stage_timings=stage_timings,
+            )
+            logger.error(
+                "Episode %s failed: %s (%s)",
+                episode_dir.name,
+                exc,
+                format_episode_stage_timings(stage_timings),
+            )
+            return False
+
+    def scan_once(self) -> None:
+        discovered = self.discover_episode_dirs()
+        if not discovered:
+            self.state.maybe_persist()
+            return
+
+        for episode_dir in discovered:
+            previous_entry = self.state.get_episode(episode_dir.name)
+            decision = decide_episode_readiness(episode_dir, previous_entry)
+            if not decision.ready:
+                self._record_deferred(episode_dir, decision)
+                continue
+            if decision.signature is None:
+                raise ValueError(f"Ready episode {episode_dir} is missing a signature")
+            self.process_ready_episode(episode_dir, decision.signature)
+
+        self.state.maybe_persist()
+
+    def run(self) -> None:
+        logger.info(
+            "Watching %s for completed episodes. Output root: %s",
+            self.source_dir,
+            self.output_path,
+        )
+        try:
+            while True:
+                self.scan_once()
+                time.sleep(self.poll_interval)
+        finally:
+            self.dataset_manager.finalize_and_close()
+
+
+def main(args: argparse.Namespace) -> None:
+    with args.config_path.open("r", encoding="utf-8") as file:
+        config_data = yaml.safe_load(file)
+
+    data_key, _ = select_data_template(config_data, args.data_key)
+    output_path = resolve_dataset_output_path(args.repo_name, args.output_path)
+
+    converter = IncrementalConverter(
+        config_data=config_data,
+        config_path=args.config_path,
+        repo_id=str(args.repo_name),
+        output_path=output_path,
+        source_dir=Path(args.source_dir).expanduser(),
+        data_key=data_key,
+        fps=args.fps,
+        robot_type=args.robot_type,
+        max_time_diff_ms=args.max_time_diff_ms,
+        state_file_name=args.state_file_name,
+        poll_interval=args.poll_interval,
+        enable_anomaly_detection=not args.disable_anomaly_detection,
+    )
+    converter.run()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Incrementally convert NEDF2 Flexiv TDK episodes to LeRobot datasets"
+    )
+    parser.add_argument(
+        "config_path",
+        type=Path,
+        nargs="?",
+        default=DEFAULT_CONFIG_PATH,
+        help="Path to the config YAML file",
+    )
+    parser.add_argument(
+        "repo_name",
+        type=Path,
+        nargs="?",
+        default=DEFAULT_REPO_NAME,
+        help="Dataset repo id under HF_LEROBOT_HOME when --output-path is not set",
+    )
+    parser.add_argument(
+        "--source-dir",
+        type=str,
+        default=DEFAULT_SOURCE_DIR,
+        help="Directory containing episode_* folders",
+    )
+    parser.add_argument(
+        "--output-path",
+        type=str,
+        default=DEFAULT_OUTPUT_PATH,
+        help="Explicit dataset output path")
+    parser.add_argument("--data-key", type=str, default=None, help="Select one entry from config.data")
+    parser.add_argument("--fps", type=int, default=25, help="Dataset FPS metadata")
+    parser.add_argument("--robot-type", type=str, default=None, help="Override robot type")
+    parser.add_argument(
+        "--max-time-diff-ms",
+        type=float,
+        default=50.0,
+        help="Maximum timestamp delta for alignment in milliseconds",
+    )
+    parser.add_argument(
+        "--state-file",
+        "--state-file-name",
+        dest="state_file_name",
+        default=DEFAULT_STATE_FILE_NAME,
+        help="Filename used to track incremental conversion state",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="Seconds between directory scans",
+    )
+    parser.add_argument(
+        "--disable-anomaly-detection",
+        action="store_true",
+        help="Disable anomaly checks before conversion",
+    )
+    main(parser.parse_args())
