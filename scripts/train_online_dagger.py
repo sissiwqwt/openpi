@@ -283,6 +283,8 @@ def main(args: _config.OnlineDaggerTrainConfig):
         config = dataclasses.replace(
             config, weight_loader=_weight_loaders.CheckpointWeightLoader(params_path=args.init_checkpoint)
         )
+    if args.save_interval is not None:
+        config = dataclasses.replace(config, save_interval=args.save_interval)
 
     # Use online dagger config directly from args
     online_config = args

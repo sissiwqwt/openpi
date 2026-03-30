@@ -796,6 +796,8 @@ class OnlineDaggerTrainConfig:
     # Path to a checkpoint to initialize model weights from (e.g., "./checkpoints/<config>/<exp>/<step>/params")
     # If not provided, uses the weight_loader defined in the base config
     init_checkpoint: str | None = None
+    # Override checkpoint save frequency (in training steps). If None, use base config value.
+    save_interval: int | None = None
 
     # Data cloud endpoint for fetching new episodes
     datacloud_endpoint: str = "http://127.0.0.1:8083"
