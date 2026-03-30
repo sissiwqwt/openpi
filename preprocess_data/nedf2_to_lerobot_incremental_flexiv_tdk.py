@@ -1,8 +1,9 @@
 """
 Incrementally convert NEDF2 Flexiv TDK episodes into per-episode LeRobot datasets.
 
-Each source episode is processed only after a `.done` marker appears. Converted output
-is written into one dataset directory per episode under the chosen output root.
+Each source episode is processed only after a completion marker appears. `.done` is the
+preferred marker and legacy `.down` is accepted for compatibility. Converted output is
+written into one dataset directory per episode under the chosen output root.
 """
 
 from __future__ import annotations
@@ -18,12 +19,15 @@ from pathlib import Path
 from typing import Any
 
 from nedf2_to_lerobot_offline_flexiv_tdk import (
-    HF_LEROBOT_HOME,
+    DEFAULT_FPS,
+    DEFAULT_FRAME_DOWNSAMPLE,
     LeRobotDataset,
     NEDF2EpisodeAnomalyDetector,
     add_aligned_frames_to_dataset,
     build_dataset_features,
     build_feature_stream_specs,
+    create_episode_dataset,
+    downsample_reference_timestamps,
     infer_robot_type,
     load_episode_with_timestamps,
     log_control_flag_filter_summary,
@@ -50,7 +54,8 @@ except Exception:
 
 STATE_VERSION = 1
 DEFAULT_STATE_FILE_NAME = "nedf_incremental_state.json"
-EPISODE_DONE_MARKER_NAME = ".done"
+EPISODE_DONE_MARKER_NAMES = (".done", ".down")
+EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
 DEFAULT_CONFIG_PATH = Path("preprocess_data/configs/flexiv_tdk_test.yaml")
 DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_incremental")
 DEFAULT_SOURCE_DIR = Path("dataset_nedf2")
@@ -141,24 +146,36 @@ def compute_episode_signature(episode_dir: Path) -> EpisodeSignature:
 def required_episode_files(episode_dir: Path) -> list[Path]:
     return [
         episode_dir / "metadata.json",
-        episode_dir / "timestamps.json",
         episode_dir / "data" / "mcap_index.json",
     ]
 
 
+def episode_done_marker_hint() -> str:
+    return " or ".join(EPISODE_DONE_MARKER_NAMES)
+
+
+def episode_done_marker_paths(episode_dir: Path) -> list[Path]:
+    return [episode_dir / marker_name for marker_name in EPISODE_DONE_MARKER_NAMES]
+
+
+def has_episode_done_marker(episode_dir: Path) -> bool:
+    return any(marker_path.exists() for marker_path in episode_done_marker_paths(episode_dir))
+
+
 def episode_done_marker_path(episode_dir: Path) -> Path:
+    for marker_path in episode_done_marker_paths(episode_dir):
+        if marker_path.exists():
+            return marker_path
     return episode_dir / EPISODE_DONE_MARKER_NAME
 
 
-def write_done_marker(directory: Path) -> Path:
-    marker_path = directory / EPISODE_DONE_MARKER_NAME
-    marker_path.write_text("", encoding="utf-8")
-    return marker_path
+def is_episode_dataset_dir(path: Path) -> bool:
+    return path.is_dir() and (path.name.startswith("episode_") or path.name.startswith("ep_"))
 
 
 def is_episode_structurally_complete(episode_dir: Path) -> tuple[bool, str]:
-    if not episode_done_marker_path(episode_dir).exists():
-        return False, f"waiting for {EPISODE_DONE_MARKER_NAME} marker"
+    if not has_episode_done_marker(episode_dir):
+        return False, f"waiting for completion marker ({episode_done_marker_hint()})"
 
     missing = [
         str(path.relative_to(episode_dir))
@@ -219,7 +236,11 @@ def validate_output_root(output_path: Path, state_file_name: str) -> Path:
     if state_path.exists():
         return state_path
 
-    if any(True for _ in output_path.iterdir()):
+    entries = list(output_path.iterdir())
+    if entries and all(is_episode_dataset_dir(entry) for entry in entries):
+        return state_path
+
+    if entries:
         raise ValueError(
             f"Output path {output_path} already contains data but is missing {state_file_name}"
         )
@@ -253,6 +274,7 @@ class IncrementalStateStore:
         source_dir: Path,
         config_path: Path,
         data_key: str,
+        reset_state: bool = False,
     ) -> None:
         self.path = path
         self.payload = {
@@ -264,6 +286,11 @@ class IncrementalStateStore:
             "episodes": {},
             "last_scan_at": None,
         }
+        if reset_state and self.path.exists():
+            if not self.path.is_file():
+                raise ValueError(f"State path must be a file: {self.path}")
+            logger.warning("Resetting incremental state file: %s", self.path)
+            self.path.unlink()
         if self.path.exists():
             self._load()
 
@@ -274,7 +301,11 @@ class IncrementalStateStore:
 
         for key in ("repo_name", "source_dir", "config_path", "data_key"):
             if loaded.get(key) != self.payload[key]:
-                raise ValueError(f"State file {self.path} does not match current {key}")
+                raise ValueError(
+                    f"State file {self.path} does not match current {key}: "
+                    f"saved={loaded.get(key)!r}, current={self.payload[key]!r}. "
+                    "Use --reset-state to rebuild the state file."
+                )
         self.payload = loaded
 
     def maybe_persist(self) -> None:
@@ -348,15 +379,12 @@ class DatasetManager:
                 raise ValueError(f"Output path exists but is not a clean dataset root: {dataset_root}")
             dataset_root.rmdir()
 
-        self.dataset = LeRobotDataset.create(
+        self.dataset = create_episode_dataset(
             repo_id=self.repo_id,
             root=dataset_root,
             robot_type=self.robot_type,
             fps=self.fps,
             features=self.dataset_features,
-            use_videos=True,
-            image_writer_threads=10,
-            image_writer_processes=5,
         )
         self.current_episode_name = episode_name
         return self.dataset
@@ -390,9 +418,11 @@ class IncrementalConverter:
         source_dir: Path,
         data_key: str,
         fps: int,
+        frame_downsample: int,
         robot_type: str | None,
         max_time_diff_ms: float,
         state_file_name: str,
+        reset_state: bool,
         poll_interval: float,
         enable_anomaly_detection: bool,
     ) -> None:
@@ -403,6 +433,7 @@ class IncrementalConverter:
         self.source_dir = source_dir
         self.data_key = data_key
         self.fps = fps
+        self.frame_downsample = frame_downsample
         self.max_time_diff_ms = max_time_diff_ms
         self.poll_interval = poll_interval
         self.enable_anomaly_detection = enable_anomaly_detection
@@ -428,6 +459,7 @@ class IncrementalConverter:
             source_dir=self.source_dir,
             config_path=self.config_path,
             data_key=self.data_key,
+            reset_state=reset_state,
         )
         self.dataset_manager = DatasetManager(
             repo_id=self.repo_id,
@@ -450,7 +482,7 @@ class IncrementalConverter:
             if self.enable_anomaly_detection:
                 stage_started_at = time.perf_counter()
                 detector = NEDF2EpisodeAnomalyDetector(
-                    episode_idx=dataset.meta.total_episodes,
+                    episode_idx=parse_episode_index(episode_dir),
                     episode_path=episode_dir,
                     data_dict=data_dict,
                     timestamp_dict=timestamp_dict,
@@ -471,7 +503,10 @@ class IncrementalConverter:
                     )
 
             reference_spec = select_reference_image_feature(self.feature_specs, timestamp_dict)
-            reference_timestamps = timestamp_dict[reference_spec.device_key]
+            reference_timestamps = downsample_reference_timestamps(
+                timestamp_dict[reference_spec.device_key],
+                self.frame_downsample,
+            )
             max_time_diff_s = self.max_time_diff_ms / 1000.0
 
             stage_started_at = time.perf_counter()
@@ -532,6 +567,7 @@ class IncrementalConverter:
             "status": "failed",
             "signature": asdict(signature),
             "error_message": error_message,
+            "reason": None,
         }
         if processing_duration_s is not None:
             payload["processing_duration_seconds"] = processing_duration_s
@@ -557,15 +593,13 @@ class IncrementalConverter:
             "converted_at": utc_now_iso(),
             "dataset_path": str(dataset_root),
             "error_message": None,
+            "reason": None,
         }
         if processing_duration_s is not None:
             payload["processing_duration_seconds"] = processing_duration_s
         if stage_timings is not None:
             payload["stage_timings_seconds"] = stage_timings.to_dict()
         self.state.update_episode(episode_dir.name, **payload)
-
-    def _mark_output_dataset_done(self, episode_dir: Path) -> Path:
-        return write_done_marker(self.dataset_manager.dataset_root_for_episode(episode_dir.name))
 
     def process_ready_episode(self, episode_dir: Path, signature: EpisodeSignature) -> bool:
         existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
@@ -577,7 +611,6 @@ class IncrementalConverter:
                 saved_frames=0,
                 processing_duration_s=0.0,
             )
-            self._mark_output_dataset_done(episode_dir)
             return True
 
         dataset = self.dataset_manager.ensure_open(episode_dir.name)
@@ -595,7 +628,6 @@ class IncrementalConverter:
                 processing_duration_s=processing_duration_s,
                 stage_timings=result.stage_timings,
             )
-            self._mark_output_dataset_done(episode_dir)
             logger.info(
                 "Episode %s converted: %d frames, %s",
                 episode_dir.name,
@@ -633,8 +665,19 @@ class IncrementalConverter:
 
         for episode_dir in discovered:
             previous_entry = self.state.get_episode(episode_dir.name)
+            if previous_entry and previous_entry.get("status") == "converted":
+                existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
+                if existing_episode_count is None or existing_episode_count <= 0:
+                    logger.warning(
+                        "State marks %s converted but output dataset is missing or empty at %s; reprocessing",
+                        episode_dir.name,
+                        self.dataset_manager.dataset_root_for_episode(episode_dir.name),
+                    )
+                    previous_entry = None
             decision = decide_episode_readiness(episode_dir, previous_entry)
             if not decision.ready:
+                if previous_entry and decision.reason in {"already converted", "failed and unchanged"}:
+                    continue
                 self._record_deferred(episode_dir, decision)
                 continue
             if decision.signature is None:
@@ -672,9 +715,11 @@ def main(args: argparse.Namespace) -> None:
         source_dir=Path(args.source_dir).expanduser(),
         data_key=data_key,
         fps=args.fps,
+        frame_downsample=args.frame_downsample,
         robot_type=args.robot_type,
         max_time_diff_ms=args.max_time_diff_ms,
         state_file_name=args.state_file_name,
+        reset_state=args.reset_state,
         poll_interval=args.poll_interval,
         enable_anomaly_detection=not args.disable_anomaly_detection,
     )
@@ -711,7 +756,13 @@ if __name__ == "__main__":
         default=DEFAULT_OUTPUT_PATH,
         help="Explicit dataset output path")
     parser.add_argument("--data-key", type=str, default=None, help="Select one entry from config.data")
-    parser.add_argument("--fps", type=int, default=25, help="Dataset FPS metadata")
+    parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Dataset FPS metadata")
+    parser.add_argument(
+        "--frame-downsample",
+        type=int,
+        default=DEFAULT_FRAME_DOWNSAMPLE,
+        help="Keep every Nth aligned image frame",
+    )
     parser.add_argument("--robot-type", type=str, default=None, help="Override robot type")
     parser.add_argument(
         "--max-time-diff-ms",
@@ -725,6 +776,11 @@ if __name__ == "__main__":
         dest="state_file_name",
         default=DEFAULT_STATE_FILE_NAME,
         help="Filename used to track incremental conversion state",
+    )
+    parser.add_argument(
+        "--reset-state",
+        action="store_true",
+        help="Discard the existing incremental state file and rebuild it for the current source/output",
     )
     parser.add_argument(
         "--poll-interval",

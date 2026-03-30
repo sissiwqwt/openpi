@@ -45,6 +45,10 @@ DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_test")
 REQUIRED_FEATURES = ("left_wrist_img", "state", "actions")
 DEFAULT_OUTPUT_PATH = Path("dataset_lerobot")
 CONTROL_FLAG_FEATURE_NAME = "control_flag"
+EPISODE_DONE_MARKER_NAMES = (".done", ".down")
+EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
+DEFAULT_FPS = 30
+DEFAULT_FRAME_DOWNSAMPLE = 3
 
 @dataclass(frozen=True)
 class FeatureStreamSpec:
@@ -100,11 +104,56 @@ def normalize_features(features: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def build_dataset_features(features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     dataset_features: dict[str, dict[str, Any]] = {}
     for key, spec in features.items():
-        dataset_spec = dict(spec)
-        if dataset_spec.get("dtype") == "image":
-            dataset_spec["dtype"] = "video"
-        dataset_features[key] = dataset_spec
+        dataset_features[key] = dict(spec)
     return dataset_features
+
+
+def create_episode_dataset(
+    *,
+    repo_id: str,
+    root: Path,
+    robot_type: str,
+    fps: int,
+    features: dict[str, dict[str, Any]],
+) -> LeRobotDataset:
+    root.parent.mkdir(parents=True, exist_ok=True)
+    return LeRobotDataset.create(
+        repo_id=repo_id,
+        root=root,
+        robot_type=robot_type,
+        fps=fps,
+        features=features,
+        use_videos=False,
+        image_writer_threads=0,
+        image_writer_processes=0,
+    )
+
+
+def downsample_reference_timestamps(reference_timestamps: np.ndarray, factor: int) -> np.ndarray:
+    if factor < 1:
+        raise ValueError(f"frame_downsample must be >= 1, got {factor}")
+    if factor == 1 or len(reference_timestamps) == 0:
+        return np.ascontiguousarray(reference_timestamps)
+    return np.ascontiguousarray(reference_timestamps[::factor])
+
+
+def episode_done_marker_hint() -> str:
+    return " or ".join(EPISODE_DONE_MARKER_NAMES)
+
+
+def episode_done_marker_paths(episode_dir: Path) -> list[Path]:
+    return [episode_dir / marker_name for marker_name in EPISODE_DONE_MARKER_NAMES]
+
+
+def has_episode_done_marker(episode_dir: Path) -> bool:
+    return any(marker_path.exists() for marker_path in episode_done_marker_paths(episode_dir))
+
+
+def episode_done_marker_path(episode_dir: Path) -> Path:
+    for marker_path in episode_done_marker_paths(episode_dir):
+        if marker_path.exists():
+            return marker_path
+    return episode_dir / EPISODE_DONE_MARKER_NAME
 
 
 def infer_robot_type(features: dict[str, dict[str, Any]]) -> str:
@@ -656,6 +705,65 @@ class NEDF2EpisodeAnomalyDetector:
         self.config = config or {}
         self.feature_specs = feature_specs
         self.anomalies: list[dict[str, Any]] = []
+        self._sanitized_timestamps_cache: dict[str, tuple[np.ndarray, int]] = {}
+
+    def _sanitize_timestamps_for_anomaly_checks(
+        self,
+        source_alias: str,
+        source_key: str,
+        timestamps: np.ndarray,
+    ) -> tuple[np.ndarray, int]:
+        cached = self._sanitized_timestamps_cache.get(source_key)
+        if cached is not None:
+            return cached
+
+        if len(timestamps) < 3:
+            result = (timestamps, 0)
+            self._sanitized_timestamps_cache[source_key] = result
+            return result
+
+        max_gap = float(self.config.get("max_timestamp_gap", 1.0))
+        sanitized = timestamps
+        trimmed = 0
+
+        while len(sanitized) >= 3 and trimmed < 3:
+            diffs = np.diff(sanitized)
+            first_gap = float(diffs[0])
+            if first_gap <= 0:
+                break
+
+            tail_diffs = diffs[1 : 1 + min(10, len(diffs) - 1)]
+            if len(tail_diffs) == 0:
+                break
+
+            positive_tail_diffs = tail_diffs[tail_diffs > 0]
+            if len(positive_tail_diffs) == 0:
+                break
+
+            typical_gap = float(np.median(positive_tail_diffs))
+            if typical_gap <= 0:
+                break
+
+            if first_gap <= max(max_gap * 10.0, typical_gap * 20.0):
+                break
+
+            sanitized = sanitized[1:]
+            trimmed += 1
+
+        if trimmed > 0:
+            self._add_anomaly(
+                "warning",
+                f"Source '{source_alias}' ignored {trimmed} disconnected leading timestamp sample(s)",
+                {
+                    "source_alias": source_alias,
+                    "source_key": source_key,
+                    "trimmed_samples": trimmed,
+                },
+            )
+
+        result = (sanitized, trimmed)
+        self._sanitized_timestamps_cache[source_key] = result
+        return result
 
     def _add_anomaly(
         self,
@@ -692,6 +800,9 @@ class NEDF2EpisodeAnomalyDetector:
         for source_alias, source_key, is_image in iter_unique_sources(self.feature_specs):
             timestamps = self.timestamp_dict.get(source_key)
             if timestamps is None or len(timestamps) < 2:
+                continue
+            timestamps, _ = self._sanitize_timestamps_for_anomaly_checks(source_alias, source_key, timestamps)
+            if len(timestamps) < 2:
                 continue
 
             duration = timestamps[-1] - timestamps[0]
@@ -745,6 +856,9 @@ class NEDF2EpisodeAnomalyDetector:
         for source_alias, source_key, _ in iter_unique_sources(self.feature_specs):
             timestamps = self.timestamp_dict.get(source_key)
             if timestamps is None or len(timestamps) < 2:
+                continue
+            timestamps, _ = self._sanitize_timestamps_for_anomaly_checks(source_alias, source_key, timestamps)
+            if len(timestamps) < 2:
                 continue
 
             time_diffs = np.diff(timestamps)
@@ -887,6 +1001,13 @@ def extract_episode_jobs(
         )
 
         for episode_dir in episode_dirs:
+            if not has_episode_done_marker(episode_dir):
+                logger.info(
+                    "Skipping %s: waiting for completion marker (%s)",
+                    episode_dir,
+                    episode_done_marker_hint(),
+                )
+                continue
             if parse_episode_index(episode_dir) in prepared["invalid_id"]:
                 continue
             jobs.append(
@@ -908,7 +1029,8 @@ class Converter:
         repo_id: str,
         output_path: Path,
         robot_type: str | None = None,
-        fps: int = 25,
+        fps: int = DEFAULT_FPS,
+        frame_downsample: int = DEFAULT_FRAME_DOWNSAMPLE,
         enable_anomaly_detection: bool = True,
         push_to_hub: bool = False,
         max_time_diff_ms: float = 50.0,
@@ -920,6 +1042,7 @@ class Converter:
         self.dataset_features = build_dataset_features(self.features)
         self.robot_type = robot_type or infer_robot_type(self.features)
         self.fps = fps
+        self.frame_downsample = frame_downsample
         self.enable_anomaly_detection = enable_anomaly_detection
         self.push_to_hub = push_to_hub
         self.max_time_diff_ms = max_time_diff_ms
@@ -928,7 +1051,6 @@ class Converter:
     def process_episode(
         self,
         dataset: LeRobotDataset,
-        episode_idx: int,
         job: EpisodeJob,
     ) -> int:
         feature_specs = build_feature_stream_specs(
@@ -944,7 +1066,7 @@ class Converter:
 
         if self.enable_anomaly_detection:
             detector = NEDF2EpisodeAnomalyDetector(
-                episode_idx=episode_idx,
+                episode_idx=parse_episode_index(job.episode_dir),
                 episode_path=job.episode_dir,
                 data_dict=data_dict,
                 timestamp_dict=timestamp_dict,
@@ -962,7 +1084,10 @@ class Converter:
                 raise ValueError(f"Episode {job.episode_dir.name} failed anomaly checks")
 
         reference_spec = select_reference_image_feature(feature_specs, timestamp_dict)
-        reference_timestamps = timestamp_dict[reference_spec.device_key]
+        reference_timestamps = downsample_reference_timestamps(
+            timestamp_dict[reference_spec.device_key],
+            self.frame_downsample,
+        )
         max_time_diff_s = self.max_time_diff_ms / 1000.0
 
         frame_stats = add_aligned_frames_to_dataset(
@@ -988,36 +1113,39 @@ class Converter:
         return frame_stats.saved_frames
 
     def run(self) -> None:
-        dataset = LeRobotDataset.create(
-            repo_id=self.repo_id,
-            root=self.output_path,
-            robot_type=self.robot_type,
-            fps=self.fps,
-            features=self.dataset_features,
-            use_videos=True,
-            image_writer_threads=10,
-            image_writer_processes=5,
-        )
+        if self.push_to_hub:
+            raise ValueError("Per-episode export does not support --push-to-hub")
 
         jobs = extract_episode_jobs(self.config, self.features)
-        for episode_idx, job in enumerate(tqdm(jobs, desc="Processing episodes")):
+        for job in tqdm(jobs, desc="Processing episodes"):
+            dataset_root = self.output_path / job.episode_dir.name
+            if dataset_root.exists():
+                shutil.rmtree(dataset_root)
+
+            dataset = create_episode_dataset(
+                repo_id=self.repo_id,
+                root=dataset_root,
+                robot_type=self.robot_type,
+                fps=self.fps,
+                features=self.dataset_features,
+            )
+            failed = False
             try:
-                saved_frames = self.process_episode(dataset, episode_idx, job)
+                saved_frames = self.process_episode(dataset, job)
                 logger.info(
                     "Episode %s converted with %d frames",
                     job.episode_dir.name,
                     saved_frames,
                 )
             except Exception as exc:
+                failed = True
                 logger.error("Failed to process %s: %s", job.episode_dir, exc)
-
-        if self.push_to_hub:
-            dataset.push_to_hub(
-                tags=["flexiv", self.robot_type],
-                private=True,
-                push_videos=True,
-                license="apache-2.0",
-            )
+            finally:
+                finalize = getattr(dataset, "finalize", None)
+                if callable(finalize):
+                    finalize()
+                if failed and dataset_root.exists():
+                    shutil.rmtree(dataset_root)
 
 
 def main(args: argparse.Namespace) -> None:
@@ -1034,6 +1162,7 @@ def main(args: argparse.Namespace) -> None:
         output_path=output_path,
         robot_type=args.robot_type,
         fps=args.fps,
+        frame_downsample=args.frame_downsample,
         enable_anomaly_detection=not args.disable_anomaly_detection,
         push_to_hub=args.push_to_hub,
         max_time_diff_ms=args.max_time_diff_ms,
@@ -1062,7 +1191,13 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_OUTPUT_PATH,
         help="Explicit dataset output path")
-    parser.add_argument("--fps", type=int, default=25, help="Dataset FPS metadata")
+    parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Dataset FPS metadata")
+    parser.add_argument(
+        "--frame-downsample",
+        type=int,
+        default=DEFAULT_FRAME_DOWNSAMPLE,
+        help="Keep every Nth aligned image frame",
+    )
     parser.add_argument("--robot-type", type=str, default=None, help="Override robot type")
     parser.add_argument(
         "--max-time-diff-ms",
