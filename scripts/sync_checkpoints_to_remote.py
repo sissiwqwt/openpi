@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import logging
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +19,39 @@ from typing import Sequence
 
 
 LOGGER = logging.getLogger("sync_checkpoints_to_remote")
+
+ORBAX_TMP_DIR_SUFFIX = ".orbax-checkpoint-tmp-"
+RSYNC_STEP_EXCLUDES = ("train_state/", f"*{ORBAX_TMP_DIR_SUFFIX}*")
+
+INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
+IN_ATTRIB = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_IGNORED = 0x00008000
+
+PARENT_WATCH_MASK = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB
+CHECKPOINT_DIR_WATCH_MASK = (
+    IN_CREATE
+    | IN_DELETE
+    | IN_MOVED_FROM
+    | IN_MOVED_TO
+    | IN_ATTRIB
+    | IN_CLOSE_WRITE
+    | IN_DELETE_SELF
+    | IN_MOVE_SELF
+)
+
+LIBC = ctypes.CDLL("libc.so.6", use_errno=True) if sys.platform.startswith("linux") else None
+if LIBC is not None:
+    LIBC.inotify_init1.argtypes = [ctypes.c_int]
+    LIBC.inotify_init1.restype = ctypes.c_int
+    LIBC.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    LIBC.inotify_add_watch.restype = ctypes.c_int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,7 +88,7 @@ class LocalSourceTarget:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Continuously watch an OpenPI experiment checkpoint directory and push the newest stable "
+            "Continuously watch an OpenPI experiment checkpoint directory and push the newest completed "
             "checkpoint step to a remote server over rsync+ssh."
         )
     )
@@ -126,15 +162,18 @@ def parse_args() -> argparse.Namespace:
         "--interval-seconds",
         type=int,
         default=300,
-        help="How often to scan and sync. Default: 300 seconds (5 minutes).",
+        help=(
+            "Retry timeout in seconds after a failed sync while waiting for filesystem events. "
+            "Successful sync cycles do not sleep or poll. Default: 300 seconds."
+        ),
     )
     parser.add_argument(
         "--stability-seconds",
         type=int,
         default=120,
         help=(
-            "Only checkpoint steps whose newest file has not changed for at least this many seconds "
-            "will be considered safe to sync."
+            "Deprecated compatibility flag. Checkpoint completeness is validated structurally and this "
+            "value is ignored."
         ),
     )
     parser.add_argument(
@@ -259,6 +298,7 @@ def rsync_to_remote(
     local_source_target: LocalSourceTarget | None,
     verbose: bool,
     is_directory: bool,
+    exclude_patterns: Sequence[str] = (),
 ) -> None:
     if run_rsync_on_remote:
         if local_source_target is None:
@@ -274,8 +314,10 @@ def rsync_to_remote(
         if is_directory:
             source_path = local_source.as_posix().rstrip("/") + "/"
             source = f"{local_source_target.ssh_host}:{shlex.quote(source_path)}"
+            exclude_args = " ".join(f"--exclude={shlex.quote(pattern)}" for pattern in exclude_patterns)
             remote_command = (
                 f"{shlex.quote(rsync_bin)} -az --partial --info=progress2 --human-readable --delete "
+                f"{exclude_args} "
                 f"-e {shlex.quote(remote_ssh_command_string)} {source} {remote_destination}/"
             )
         else:
@@ -293,6 +335,8 @@ def rsync_to_remote(
 
     command = [rsync_bin, "-az", "--partial", "--info=progress2", "--human-readable", "-e", ssh_command_string]
     if is_directory:
+        for pattern in exclude_patterns:
+            command.extend(["--exclude", pattern])
         command.append("--delete")
         command.append(f"{local_source.as_posix().rstrip('/')}/")
         command.append(f"{destination.rstrip('/')}/")
@@ -305,27 +349,62 @@ def rsync_to_remote(
 def iter_step_directories(checkpoint_dir: Path) -> list[Path]:
     if not checkpoint_dir.exists():
         return []
-    return sorted(path for path in checkpoint_dir.iterdir() if path.is_dir() and path.name.isdigit())
+    return sorted(
+        path
+        for path in checkpoint_dir.iterdir()
+        if path.is_dir() and path.name.isdigit() and ORBAX_TMP_DIR_SUFFIX not in path.name
+    )
 
 
-def newest_tree_mtime(path: Path) -> float:
-    newest = path.stat().st_mtime
+def directory_has_entries(path: Path) -> bool:
     try:
-        for child in path.rglob("*"):
-            newest = max(newest, child.stat().st_mtime)
+        next(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError, StopIteration):
+        return False
+    return True
+
+
+def contains_orbax_tmp_entries(path: Path) -> bool:
+    try:
+        return any(ORBAX_TMP_DIR_SUFFIX in child.name for child in path.rglob("*"))
     except FileNotFoundError:
-        # The training process may still be writing into this directory. Treat it as unstable for this cycle.
-        return time.time()
-    return newest
+        return True
 
 
-def latest_stable_step(checkpoint_dir: Path, stability_seconds: int) -> tuple[int, Path] | None:
-    now = time.time()
+def validate_step_for_sync(step_dir: Path) -> tuple[bool, str]:
+    if not step_dir.exists():
+        return False, "step directory does not exist"
+    if not step_dir.is_dir():
+        return False, "step path is not a directory"
+    if ORBAX_TMP_DIR_SUFFIX in step_dir.name:
+        return False, "step directory is still an Orbax temporary path"
+
+    params_dir = step_dir / "params"
+    if not params_dir.is_dir():
+        return False, "missing params/ directory"
+    if not directory_has_entries(params_dir):
+        return False, "params/ directory is empty"
+    if contains_orbax_tmp_entries(params_dir):
+        return False, "params/ still contains Orbax temporary entries"
+
+    assets_dir = step_dir / "assets"
+    if assets_dir.exists():
+        if not assets_dir.is_dir():
+            return False, "assets path exists but is not a directory"
+        if contains_orbax_tmp_entries(assets_dir):
+            return False, "assets/ still contains Orbax temporary entries"
+
+    return True, "ready"
+
+
+def latest_completed_step(checkpoint_dir: Path) -> tuple[int, Path] | None:
     candidates: list[tuple[int, Path]] = []
     for step_dir in iter_step_directories(checkpoint_dir):
-        age = now - newest_tree_mtime(step_dir)
-        if age >= stability_seconds:
+        valid, reason = validate_step_for_sync(step_dir)
+        if valid:
             candidates.append((int(step_dir.name), step_dir))
+        else:
+            LOGGER.debug("Skipping checkpoint step %s: %s", step_dir.name, reason)
     if not candidates:
         return None
     return max(candidates, key=lambda item: item[0])
@@ -403,6 +482,79 @@ def sync_root_files(
             )
 
 
+def add_inotify_watch(fd: int, path: Path, mask: int) -> int:
+    if LIBC is None:
+        raise RuntimeError("Event-driven checkpoint watching is supported only on Linux.")
+    watch_descriptor = LIBC.inotify_add_watch(fd, os.fsencode(path), mask)
+    if watch_descriptor < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(path))
+    return watch_descriptor
+
+
+def nearest_existing_parent(path: Path) -> Path:
+    current = path
+    while not current.exists():
+        if current.parent == current:
+            raise FileNotFoundError(f"No existing parent directory found for {path}")
+        current = current.parent
+    return current
+
+
+def wait_for_local_update(checkpoint_dir: Path, *, timeout_seconds: int | None, verbose: bool) -> bool:
+    if LIBC is None:
+        raise RuntimeError("Event-driven checkpoint watching requires Linux inotify support.")
+
+    watch_parent = nearest_existing_parent(checkpoint_dir.parent)
+    fd = LIBC.inotify_init1(0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), "inotify_init1")
+
+    try:
+        parent_watch = add_inotify_watch(fd, watch_parent, PARENT_WATCH_MASK)
+        checkpoint_watch = None
+        if checkpoint_dir.exists():
+            checkpoint_watch = add_inotify_watch(fd, checkpoint_dir, CHECKPOINT_DIR_WATCH_MASK)
+
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        timeout_ms = None if timeout_seconds is None else max(0, int(timeout_seconds * 1000))
+        if verbose:
+            if timeout_seconds is None:
+                LOGGER.debug("Waiting for filesystem changes under %s", checkpoint_dir)
+            else:
+                LOGGER.debug(
+                    "Waiting for filesystem changes under %s with retry timeout %ss",
+                    checkpoint_dir,
+                    timeout_seconds,
+                )
+
+        if not poller.poll(timeout_ms):
+            return False
+
+        event_buffer = os.read(fd, 65536)
+        offset = 0
+        while offset + INOTIFY_EVENT_STRUCT.size <= len(event_buffer):
+            watch_descriptor, mask, _cookie, name_length = INOTIFY_EVENT_STRUCT.unpack_from(event_buffer, offset)
+            offset += INOTIFY_EVENT_STRUCT.size
+            raw_name = event_buffer[offset : offset + name_length]
+            offset += name_length
+            name = raw_name.rstrip(b"\0").decode("utf-8", errors="ignore")
+
+            if watch_descriptor == parent_watch:
+                if watch_parent != checkpoint_dir.parent or name == checkpoint_dir.name:
+                    return True
+            if checkpoint_watch is not None and watch_descriptor == checkpoint_watch:
+                if mask & IN_IGNORED:
+                    return True
+                return True
+
+        return True
+    finally:
+        os.close(fd)
+
+
 def promote_remote_step(
     target: RemoteTarget,
     rsync_bin: str,
@@ -477,6 +629,7 @@ def sync_latest_step(
         local_source_target=local_source_target,
         verbose=verbose,
         is_directory=True,
+        exclude_patterns=RSYNC_STEP_EXCLUDES,
     )
     promote_remote_step(
         target,
@@ -494,12 +647,14 @@ def main() -> int:
     args = parse_args()
     configure_logging(args.verbose)
 
-    if args.interval_seconds <= 0:
-        raise ValueError("--interval-seconds must be greater than 0.")
+    if args.interval_seconds < 0:
+        raise ValueError("--interval-seconds must be at least 0.")
     if args.stability_seconds < 0:
         raise ValueError("--stability-seconds must be at least 0.")
     if args.run_rsync_on_remote and not args.local_host_for_remote_pull:
         raise ValueError("--local-host-for-remote-pull is required when --run-rsync-on-remote is enabled.")
+    if not args.once and LIBC is None:
+        raise RuntimeError("Continuous watch mode requires Linux inotify support.")
 
     ensure_executable_exists(args.rsync_bin)
     ensure_executable_exists(args.ssh_bin)
@@ -532,13 +687,20 @@ def main() -> int:
         LOGGER.info("Rsync execution mode: remote pull from %s", local_source_target.ssh_host)
     else:
         LOGGER.info("Rsync execution mode: local push")
-    LOGGER.info("Sync interval: %ss, stability window: %ss", args.interval_seconds, args.stability_seconds)
+    LOGGER.info("Checkpoint completion check: structural validation (no mtime stability window)")
+    LOGGER.info("Step sync excludes: %s", ", ".join(RSYNC_STEP_EXCLUDES))
+    if args.stability_seconds != 120:
+        LOGGER.info("--stability-seconds=%s is ignored in this version.", args.stability_seconds)
+    if args.interval_seconds > 0:
+        LOGGER.info("Retry timeout after failed sync cycles: %ss", args.interval_seconds)
+    else:
+        LOGGER.info("Retry timeout after failed sync cycles: disabled")
 
     remote_ready = False
     last_synced_step: int | None = None
+    sync_failed = False
 
     while True:
-        cycle_start = time.time()
         try:
             if not remote_ready:
                 ensure_remote_root(target, args.ssh_bin, verbose=args.verbose)
@@ -563,11 +725,11 @@ def main() -> int:
                     local_source_target=local_source_target,
                     verbose=args.verbose,
                 )
-                stable = latest_stable_step(checkpoint_dir, args.stability_seconds)
-                if stable is None:
-                    LOGGER.info("No stable checkpoint step found yet under %s", checkpoint_dir)
+                completed = latest_completed_step(checkpoint_dir)
+                if completed is None:
+                    LOGGER.info("No completed checkpoint step found yet under %s", checkpoint_dir)
                 else:
-                    step, step_dir = stable
+                    step, step_dir = completed
                     if last_synced_step is None or step > last_synced_step:
                         sync_latest_step(
                             step,
@@ -582,23 +744,43 @@ def main() -> int:
                         )
                         last_synced_step = step
                     else:
-                        LOGGER.info("Latest stable checkpoint step is %s; nothing new to sync.", step)
+                        LOGGER.info("Latest completed checkpoint step is %s; nothing new to sync.", step)
             else:
                 LOGGER.info("Checkpoint directory does not exist yet: %s", checkpoint_dir)
+            sync_failed = False
         except subprocess.CalledProcessError as exc:
             remote_ready = False
+            sync_failed = True
             LOGGER.error("Sync cycle failed with exit code %s", exc.returncode)
         except Exception:
             remote_ready = False
+            sync_failed = True
             LOGGER.exception("Unexpected error during sync cycle")
 
         if args.once:
             return 0
 
-        elapsed = time.time() - cycle_start
-        sleep_seconds = max(1.0, args.interval_seconds - elapsed)
-        LOGGER.info("Sleeping for %.1f seconds before the next sync cycle", sleep_seconds)
-        time.sleep(sleep_seconds)
+        retry_timeout = args.interval_seconds if sync_failed and args.interval_seconds > 0 else None
+        if retry_timeout is None:
+            if sync_failed:
+                LOGGER.info("Sync failed. Waiting for the next local checkpoint change before retrying.")
+            else:
+                LOGGER.info("Waiting for the next local checkpoint change.")
+        else:
+            LOGGER.info(
+                "Sync failed. Waiting for the next local checkpoint change or a %ss retry timeout.",
+                retry_timeout,
+            )
+
+        event_detected = wait_for_local_update(
+            checkpoint_dir,
+            timeout_seconds=retry_timeout,
+            verbose=args.verbose,
+        )
+        if event_detected:
+            LOGGER.info("Detected local checkpoint activity. Starting a new sync cycle.")
+        else:
+            LOGGER.info("Retry timeout reached. Starting a new sync cycle.")
 
 
 if __name__ == "__main__":
