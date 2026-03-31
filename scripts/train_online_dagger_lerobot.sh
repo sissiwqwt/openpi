@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Experiment configs
-USED_GPUS=0,1,2,3,4,5,6,7
+USED_GPUS=1,2,3,4
 CONFIG_NAME=pi05_iPhoneSingle_towelv10_200
 EXP_NAME=towelv10_200_online
 INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv10_200/towelv10_200_run1/29999/params"
