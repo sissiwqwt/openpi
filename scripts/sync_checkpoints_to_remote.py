@@ -34,6 +34,21 @@ class RemoteTarget:
         return self.host
 
 
+@dataclasses.dataclass(frozen=True)
+class LocalSourceTarget:
+    host: str
+    user: str | None
+    port: int
+    identity_file: str | None
+    ssh_options: tuple[str, ...]
+
+    @property
+    def ssh_host(self) -> str:
+        if self.user:
+            return f"{self.user}@{self.host}"
+        return self.host
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -66,6 +81,45 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Additional ssh -o option. Repeat this flag if needed, for example "
             "--ssh-option StrictHostKeyChecking=no."
+        ),
+    )
+    parser.add_argument(
+        "--run-rsync-on-remote",
+        action="store_true",
+        help=(
+            "Run rsync on the remote machine (remote pulls from local over SSH) instead of running "
+            "rsync locally."
+        ),
+    )
+    parser.add_argument(
+        "--local-host-for-remote-pull",
+        help=(
+            "Local host/IP reachable from remote, used only when --run-rsync-on-remote is enabled. "
+            "For example, a public IP."
+        ),
+    )
+    parser.add_argument(
+        "--local-user-for-remote-pull",
+        default=os.environ.get("USER"),
+        help="Local SSH username used by remote pull mode. Defaults to current local username.",
+    )
+    parser.add_argument(
+        "--local-ssh-port-for-remote-pull",
+        type=int,
+        default=22,
+        help="Local SSH port used by remote pull mode. Default: 22.",
+    )
+    parser.add_argument(
+        "--local-identity-file-for-remote-pull",
+        help="Optional SSH private key path used by remote to SSH into local machine.",
+    )
+    parser.add_argument(
+        "--local-ssh-option-for-remote-pull",
+        action="append",
+        default=[],
+        help=(
+            "Additional ssh -o option for remote pull mode when remote connects to local. "
+            "Repeat this flag if needed."
         ),
     )
     parser.add_argument(
@@ -147,6 +201,21 @@ def build_ssh_base_command(target: RemoteTarget, ssh_bin: str) -> list[str]:
     return command
 
 
+def build_ssh_client_command(
+    *,
+    ssh_bin: str,
+    port: int,
+    identity_file: str | None,
+    ssh_options: Sequence[str],
+) -> list[str]:
+    command = [ssh_bin, "-p", str(port)]
+    if identity_file:
+        command.extend(["-i", identity_file])
+    for option in ssh_options:
+        command.extend(["-o", option])
+    return command
+
+
 def run_command(command: Sequence[str], *, verbose: bool, capture_output: bool = False) -> str:
     if verbose:
         LOGGER.debug("Running command: %s", shlex.join(command))
@@ -186,20 +255,43 @@ def rsync_to_remote(
     rsync_bin: str,
     ssh_bin: str,
     *,
+    run_rsync_on_remote: bool,
+    local_source_target: LocalSourceTarget | None,
     verbose: bool,
     is_directory: bool,
 ) -> None:
+    if run_rsync_on_remote:
+        if local_source_target is None:
+            raise ValueError("local_source_target is required when run_rsync_on_remote is enabled.")
+        remote_ssh_command = build_ssh_client_command(
+            ssh_bin="ssh",
+            port=local_source_target.port,
+            identity_file=local_source_target.identity_file,
+            ssh_options=local_source_target.ssh_options,
+        )
+        remote_ssh_command_string = shlex.join(remote_ssh_command)
+        remote_destination = shlex.quote(remote_path)
+        if is_directory:
+            source_path = local_source.as_posix().rstrip("/") + "/"
+            source = f"{local_source_target.ssh_host}:{shlex.quote(source_path)}"
+            remote_command = (
+                f"{shlex.quote(rsync_bin)} -az --partial --info=progress2 --human-readable --delete "
+                f"-e {shlex.quote(remote_ssh_command_string)} {source} {remote_destination}/"
+            )
+        else:
+            source = f"{local_source_target.ssh_host}:{shlex.quote(local_source.as_posix())}"
+            remote_command = (
+                f"{shlex.quote(rsync_bin)} -az --partial --info=progress2 --human-readable "
+                f"-e {shlex.quote(remote_ssh_command_string)} {source} {remote_destination}"
+            )
+        run_ssh(target, ssh_bin, remote_command, verbose=verbose)
+        return
+
     ssh_command = build_ssh_base_command(target, ssh_bin)
     ssh_command_string = shlex.join(ssh_command[:-1])
-    destination = f"{target.ssh_host}:{remote_path}"
+    destination = f"{target.ssh_host}:{shlex.quote(remote_path)}"
 
-    command = [
-        rsync_bin,
-        "-az",
-        "--partial",
-        "-e",
-        ssh_command_string,
-    ]
+    command = [rsync_bin, "-az", "--partial", "--info=progress2", "--human-readable", "-e", ssh_command_string]
     if is_directory:
         command.append("--delete")
         command.append(f"{local_source.as_posix().rstrip('/')}/")
@@ -289,14 +381,26 @@ def sync_root_files(
     ssh_bin: str,
     root_files: Sequence[str],
     *,
+    run_rsync_on_remote: bool,
+    local_source_target: LocalSourceTarget | None,
     verbose: bool,
 ) -> None:
     for relative_name in root_files:
         path = checkpoint_dir / relative_name
         if path.is_file():
-            remote_path = shlex.quote(f"{target.directory.rstrip('/')}/{path.name}")
+            remote_path = f"{target.directory.rstrip('/')}/{path.name}"
             LOGGER.info("Syncing root file: %s", path)
-            rsync_to_remote(path, target, remote_path, rsync_bin, ssh_bin, verbose=verbose, is_directory=False)
+            rsync_to_remote(
+                path,
+                target,
+                remote_path,
+                rsync_bin,
+                ssh_bin,
+                run_rsync_on_remote=run_rsync_on_remote,
+                local_source_target=local_source_target,
+                verbose=verbose,
+                is_directory=False,
+            )
 
 
 def promote_remote_step(
@@ -306,12 +410,14 @@ def promote_remote_step(
     step: int,
     marker_name: str,
     *,
+    run_rsync_on_remote: bool,
+    local_source_target: LocalSourceTarget | None,
     verbose: bool,
 ) -> None:
     remote_root = target.directory.rstrip("/")
     remote_step = shlex.quote(f"{remote_root}/{step}")
     remote_stage = shlex.quote(f"{remote_root}/.incoming_step_{step}")
-    remote_marker = shlex.quote(f"{remote_root}/{marker_name}")
+    remote_marker = f"{remote_root}/{marker_name}"
     remote_command = (
         f"rm -rf {remote_step} && "
         f"mv {remote_stage} {remote_step} && "
@@ -328,6 +434,8 @@ def promote_remote_step(
             remote_marker,
             rsync_bin=rsync_bin,
             ssh_bin=ssh_bin,
+            run_rsync_on_remote=run_rsync_on_remote,
+            local_source_target=local_source_target,
             verbose=verbose,
             is_directory=False,
         )
@@ -344,6 +452,8 @@ def sync_latest_step(
     ssh_bin: str,
     marker_name: str,
     *,
+    run_rsync_on_remote: bool,
+    local_source_target: LocalSourceTarget | None,
     verbose: bool,
 ) -> None:
     remote_root = target.directory.rstrip("/")
@@ -357,8 +467,27 @@ def sync_latest_step(
         verbose=verbose,
     )
     LOGGER.info("Syncing checkpoint step %s from %s", step, step_dir)
-    rsync_to_remote(step_dir, target, quoted_remote_stage, rsync_bin, ssh_bin, verbose=verbose, is_directory=True)
-    promote_remote_step(target, rsync_bin, ssh_bin, step, marker_name, verbose=verbose)
+    rsync_to_remote(
+        step_dir,
+        target,
+        remote_stage,
+        rsync_bin,
+        ssh_bin,
+        run_rsync_on_remote=run_rsync_on_remote,
+        local_source_target=local_source_target,
+        verbose=verbose,
+        is_directory=True,
+    )
+    promote_remote_step(
+        target,
+        rsync_bin,
+        ssh_bin,
+        step,
+        marker_name,
+        run_rsync_on_remote=run_rsync_on_remote,
+        local_source_target=local_source_target,
+        verbose=verbose,
+    )
 
 
 def main() -> int:
@@ -369,6 +498,8 @@ def main() -> int:
         raise ValueError("--interval-seconds must be greater than 0.")
     if args.stability_seconds < 0:
         raise ValueError("--stability-seconds must be at least 0.")
+    if args.run_rsync_on_remote and not args.local_host_for_remote_pull:
+        raise ValueError("--local-host-for-remote-pull is required when --run-rsync-on-remote is enabled.")
 
     ensure_executable_exists(args.rsync_bin)
     ensure_executable_exists(args.ssh_bin)
@@ -383,9 +514,24 @@ def main() -> int:
         identity_file=args.identity_file,
         ssh_options=tuple(args.ssh_option),
     )
+    local_source_target = (
+        LocalSourceTarget(
+            host=args.local_host_for_remote_pull,
+            user=args.local_user_for_remote_pull,
+            port=args.local_ssh_port_for_remote_pull,
+            identity_file=args.local_identity_file_for_remote_pull,
+            ssh_options=tuple(args.local_ssh_option_for_remote_pull),
+        )
+        if args.run_rsync_on_remote
+        else None
+    )
 
     LOGGER.info("Watching local checkpoint dir: %s", checkpoint_dir)
     LOGGER.info("Remote target: %s:%s", target.ssh_host, target.directory)
+    if args.run_rsync_on_remote and local_source_target is not None:
+        LOGGER.info("Rsync execution mode: remote pull from %s", local_source_target.ssh_host)
+    else:
+        LOGGER.info("Rsync execution mode: local push")
     LOGGER.info("Sync interval: %ss, stability window: %ss", args.interval_seconds, args.stability_seconds)
 
     remote_ready = False
@@ -413,6 +559,8 @@ def main() -> int:
                     args.rsync_bin,
                     args.ssh_bin,
                     root_files,
+                    run_rsync_on_remote=args.run_rsync_on_remote,
+                    local_source_target=local_source_target,
                     verbose=args.verbose,
                 )
                 stable = latest_stable_step(checkpoint_dir, args.stability_seconds)
@@ -428,6 +576,8 @@ def main() -> int:
                             args.rsync_bin,
                             args.ssh_bin,
                             args.latest_marker_name,
+                            run_rsync_on_remote=args.run_rsync_on_remote,
+                            local_source_target=local_source_target,
                             verbose=args.verbose,
                         )
                         last_synced_step = step
