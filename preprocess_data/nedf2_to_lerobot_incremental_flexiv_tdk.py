@@ -3,7 +3,8 @@ Incrementally convert NEDF2 Flexiv TDK episodes into per-episode LeRobot dataset
 
 Each source episode is processed only after a completion marker appears. `.done` is the
 preferred marker and legacy `.down` is accepted for compatibility. Converted output is
-written into one dataset directory per episode under the chosen output root.
+written into one dataset directory per episode under the chosen output root, and each
+successfully written output dataset is marked with its own `.done` file.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ STATE_VERSION = 1
 DEFAULT_STATE_FILE_NAME = "nedf_incremental_state.json"
 EPISODE_DONE_MARKER_NAMES = (".done", ".down")
 EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
+OUTPUT_DATASET_DONE_MARKER_NAME = ".done"
 DEFAULT_CONFIG_PATH = Path("preprocess_data/configs/flexiv_tdk_test.yaml")
 DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_incremental")
 DEFAULT_SOURCE_DIR = Path("dataset_nedf2")
@@ -124,6 +126,13 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name.lstrip('.')}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
     tmp_path.replace(path)
 
 
@@ -344,6 +353,9 @@ class DatasetManager:
     def dataset_root_for_episode(self, episode_name: str) -> Path:
         return self.output_path / episode_name
 
+    def done_marker_path_for_episode(self, episode_name: str) -> Path:
+        return self.dataset_root_for_episode(episode_name) / OUTPUT_DATASET_DONE_MARKER_NAME
+
     def _read_total_episodes(self, info_path: Path) -> int | None:
         if not info_path.exists():
             return None
@@ -352,6 +364,23 @@ class DatasetManager:
 
     def get_existing_episode_count(self, episode_name: str) -> int | None:
         return self._read_total_episodes(self.dataset_root_for_episode(episode_name) / "meta" / "info.json")
+
+    def has_completion_marker(self, episode_name: str) -> bool:
+        return self.done_marker_path_for_episode(episode_name).exists()
+
+    def write_completion_marker(self, episode_name: str) -> None:
+        marker_path = self.done_marker_path_for_episode(episode_name)
+        atomic_write_text(marker_path, f"completed_at={utc_now_iso()}\n")
+
+    def remove_completion_marker(self, episode_name: str) -> None:
+        marker_path = self.done_marker_path_for_episode(episode_name)
+        if marker_path.exists():
+            marker_path.unlink()
+
+    def remove_dataset_root(self, episode_name: str) -> None:
+        dataset_root = self.dataset_root_for_episode(episode_name)
+        if dataset_root.exists():
+            shutil.rmtree(dataset_root)
 
     def ensure_open(self, episode_name: str) -> LeRobotDataset:
         if self.dataset is not None and self.current_episode_name == episode_name:
@@ -604,6 +633,7 @@ class IncrementalConverter:
     def process_ready_episode(self, episode_dir: Path, signature: EpisodeSignature) -> bool:
         existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
         if existing_episode_count is not None and existing_episode_count > 0:
+            self.dataset_manager.write_completion_marker(episode_dir.name)
             self._record_success(
                 episode_dir=episode_dir,
                 signature=signature,
@@ -613,6 +643,7 @@ class IncrementalConverter:
             )
             return True
 
+        self.dataset_manager.remove_completion_marker(episode_dir.name)
         dataset = self.dataset_manager.ensure_open(episode_dir.name)
         dataset_episode_index = dataset.meta.total_episodes
         started_at = time.perf_counter()
@@ -620,6 +651,8 @@ class IncrementalConverter:
         try:
             result = self.process_episode(episode_dir, dataset)
             processing_duration_s = time.perf_counter() - started_at
+            self.dataset_manager.finalize_and_close()
+            self.dataset_manager.write_completion_marker(episode_dir.name)
             self._record_success(
                 episode_dir=episode_dir,
                 signature=signature,
@@ -640,6 +673,8 @@ class IncrementalConverter:
             cleanup_started_at = time.perf_counter()
             self.dataset_manager.clear_episode_buffer()
             self.dataset_manager.finalize_and_close()
+            self.dataset_manager.remove_completion_marker(episode_dir.name)
+            self.dataset_manager.remove_dataset_root(episode_dir.name)
             stage_timings.cleanup_after_failure_s = time.perf_counter() - cleanup_started_at
             processing_duration_s = time.perf_counter() - started_at
             self._record_failure(
@@ -674,6 +709,8 @@ class IncrementalConverter:
                         self.dataset_manager.dataset_root_for_episode(episode_dir.name),
                     )
                     previous_entry = None
+                elif not self.dataset_manager.has_completion_marker(episode_dir.name):
+                    self.dataset_manager.write_completion_marker(episode_dir.name)
             decision = decide_episode_readiness(episode_dir, previous_entry)
             if not decision.ready:
                 if previous_entry and decision.reason in {"already converted", "failed and unchanged"}:

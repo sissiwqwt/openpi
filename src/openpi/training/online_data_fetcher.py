@@ -19,6 +19,10 @@ import numpy as np
 import requests
 from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
+INCREMENTAL_EPISODE_PREFIXES = ("episode_", "ep_")
+DATASET_DONE_MARKER_NAME = ".done"
+
+
 class AdaptiveSampler:
     """
     Implements SOP-style adaptive sampling between online and offline data.
@@ -105,6 +109,8 @@ class OnlineDataFetcher:
     Cloud recordings are downloaded and converted via convert_data_to_zarr.
     Local datasets are expected to be immediate subdirectories under
     ``local_lerobot_data_root`` and are loaded directly as LeRobot datasets.
+    Incremental per-episode exports are only consumed after their output-side
+    `.done` marker is present.
 
     Local LeRobot directory scanning was added by zimo wen to support
     online data ingestion without the datacloud service.
@@ -269,7 +275,14 @@ class OnlineDataFetcher:
         return None
 
     def _is_lerobot_dataset_dir(self, dataset_root: Path) -> bool:
-        return (dataset_root / "meta").is_dir() and (dataset_root / "data").is_dir()
+        if not (dataset_root / "meta").is_dir() or not (dataset_root / "data").is_dir():
+            return False
+        if self._requires_completion_marker(dataset_root):
+            return (dataset_root / DATASET_DONE_MARKER_NAME).is_file()
+        return True
+
+    def _requires_completion_marker(self, dataset_root: Path) -> bool:
+        return dataset_root.name.startswith(INCREMENTAL_EPISODE_PREFIXES)
 
     def _load_local_lerobot_dataset(self, dataset_root: Path) -> Optional[List[Dict[str, np.ndarray]]]:
         """Load a local LeRobot dataset and convert it to per-episode arrays."""
