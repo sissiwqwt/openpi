@@ -22,7 +22,8 @@ LOGGER = logging.getLogger("sync_checkpoints_to_remote")
 
 ORBAX_TMP_DIR_SUFFIX = ".orbax-checkpoint-tmp-"
 CHECKPOINT_DONE_MARKER = ".done"
-RSYNC_STEP_EXCLUDES = ("train_state/", f"*{ORBAX_TMP_DIR_SUFFIX}*")
+RSYNC_STEP_INCLUDES = ("params/***",)
+RSYNC_STEP_EXCLUDES = ("train_state/***", f"*{ORBAX_TMP_DIR_SUFFIX}*", "*")
 
 INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
 IN_ATTRIB = 0x00000004
@@ -299,6 +300,7 @@ def rsync_to_remote(
     local_source_target: LocalSourceTarget | None,
     verbose: bool,
     is_directory: bool,
+    include_patterns: Sequence[str] = (),
     exclude_patterns: Sequence[str] = (),
 ) -> None:
     if run_rsync_on_remote:
@@ -315,9 +317,11 @@ def rsync_to_remote(
         if is_directory:
             source_path = local_source.as_posix().rstrip("/") + "/"
             source = f"{local_source_target.ssh_host}:{shlex.quote(source_path)}"
+            include_args = " ".join(f"--include={shlex.quote(pattern)}" for pattern in include_patterns)
             exclude_args = " ".join(f"--exclude={shlex.quote(pattern)}" for pattern in exclude_patterns)
             remote_command = (
                 f"{shlex.quote(rsync_bin)} -az --partial --info=progress2 --human-readable --delete "
+                f"{include_args} "
                 f"{exclude_args} "
                 f"-e {shlex.quote(remote_ssh_command_string)} {source} {remote_destination}/"
             )
@@ -336,6 +340,8 @@ def rsync_to_remote(
 
     command = [rsync_bin, "-az", "--partial", "--info=progress2", "--human-readable", "-e", ssh_command_string]
     if is_directory:
+        for pattern in include_patterns:
+            command.extend(["--include", pattern])
         for pattern in exclude_patterns:
             command.extend(["--exclude", pattern])
         command.append("--delete")
@@ -632,6 +638,7 @@ def sync_latest_step(
         local_source_target=local_source_target,
         verbose=verbose,
         is_directory=True,
+        include_patterns=RSYNC_STEP_INCLUDES,
         exclude_patterns=RSYNC_STEP_EXCLUDES,
     )
     promote_remote_step(
@@ -691,6 +698,7 @@ def main() -> int:
     else:
         LOGGER.info("Rsync execution mode: local push")
     LOGGER.info("Checkpoint completion check: structural validation (no mtime stability window)")
+    LOGGER.info("Step sync includes: %s", ", ".join(RSYNC_STEP_INCLUDES))
     LOGGER.info("Step sync excludes: %s", ", ".join(RSYNC_STEP_EXCLUDES))
     if args.stability_seconds != 120:
         LOGGER.info("--stability-seconds=%s is ignored in this version.", args.stability_seconds)
