@@ -21,6 +21,7 @@ from typing import Sequence
 LOGGER = logging.getLogger("sync_checkpoints_to_remote")
 
 ORBAX_TMP_DIR_SUFFIX = ".orbax-checkpoint-tmp-"
+CHECKPOINT_DONE_MARKER = ".done"
 RSYNC_STEP_EXCLUDES = ("train_state/", f"*{ORBAX_TMP_DIR_SUFFIX}*")
 
 INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
@@ -378,6 +379,8 @@ def validate_step_for_sync(step_dir: Path) -> tuple[bool, str]:
         return False, "step path is not a directory"
     if ORBAX_TMP_DIR_SUFFIX in step_dir.name:
         return False, "step directory is still an Orbax temporary path"
+    if not (step_dir / CHECKPOINT_DONE_MARKER).is_file():
+        return False, f"missing {CHECKPOINT_DONE_MARKER} completion marker"
 
     params_dir = step_dir / "params"
     if not params_dir.is_dir():

@@ -491,6 +491,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+            checkpoint_manager.wait_until_finished()
+            done_file = config.checkpoint_dir / str(step) / ".done"
+            done_file.write_text("done\n")
 
         # Sync checkpoint to inference server
         if (
