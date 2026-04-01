@@ -20,7 +20,7 @@ FPS=10
 TASK_DESCRIPTION="Fold the towel twice into a triangle."
 
 # Checkpoint configs
-CHECKPOINT_SAVE_INTERVAL=500
+CHECKPOINT_SAVE_INTERVAL=150
 
 # Adaptive sampling parameters
 WINDOW_SIZE=200
@@ -29,7 +29,9 @@ MIN_ONLINE_RATIO=0.2
 MAX_ONLINE_RATIO=0.8
 INITIAL_ONLINE_WEIGHT=0.5
 
-CUDA_VISIBLE_DEVICES=${USED_GPUS}
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.95
+
+CUDA_VISIBLE_DEVICES=${USED_GPUS} \
 python scripts/train_online_dagger.py \
     --config-name "${CONFIG_NAME}" \
     --exp-name "${EXP_NAME}" \
