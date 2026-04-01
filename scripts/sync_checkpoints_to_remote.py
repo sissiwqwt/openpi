@@ -22,7 +22,7 @@ LOGGER = logging.getLogger("sync_checkpoints_to_remote")
 
 ORBAX_TMP_DIR_SUFFIX = ".orbax-checkpoint-tmp-"
 CHECKPOINT_DONE_MARKER = ".done"
-RSYNC_STEP_INCLUDES = ("params/***",)
+RSYNC_STEP_INCLUDES = ("params/***", "assets/***")
 RSYNC_STEP_EXCLUDES = ("train_state/***", f"*{ORBAX_TMP_DIR_SUFFIX}*", "*")
 
 INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
