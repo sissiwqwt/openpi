@@ -19,6 +19,7 @@ class _LinenGRUCell(nn.Module):
 class _LinenGRUNetwork(nn.Module):
     hidden_size: int
     output_size: int
+    action_horizon: int
 
     @nn.compact
     def __call__(self, inputs, initial_state=None):
@@ -42,8 +43,8 @@ class _LinenGRUNetwork(nn.Module):
         return jnp.array(outputs, dtype=jnp.bfloat16)
         
     def init(self):
-        self(jnp.zeros((1, 50, 6)))
+        self(jnp.zeros((1, self.action_horizon, 6)))
 
-def GRUNetwork(hidden_size: int, output_size: int):
-    linen_mod = _LinenGRUNetwork(hidden_size=hidden_size, output_size=output_size)
+def GRUNetwork(hidden_size: int, output_size: int, action_horizon: int):
+    linen_mod = _LinenGRUNetwork(hidden_size=hidden_size, output_size=output_size, action_horizon=action_horizon)
     return nnx_bridge.ToNNX(linen_mod)

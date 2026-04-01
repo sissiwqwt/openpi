@@ -5,7 +5,6 @@ import numpy as np
 
 from openpi import transforms
 from openpi.models import model as _model
-from openpi.utils import interpolate_actions_with_ratio
 
 
 def _parse_image(image) -> np.ndarray:
@@ -39,14 +38,9 @@ class FlexivInputs(transforms.DataTransformFn):
                 "left_wrist_0_rgb": np.True_,
                 "right_wrist_0_rgb": np.True_ if self.model_type == _model.ModelType.PI0_FAST else np.False_,
             },
-            "norm_states_label": np.array([data.get("norm_states_label", 0)], dtype=np.int32),
         }
+        inputs["actions"] = data["actions"]
 
-        if "actions" in data:
-            assert data["actions"].shape[1] == 3, "actions should be (N, 3)"
-            data["actions"] = interpolate_actions_with_ratio(data["actions"], N=5)
-            actions = transforms.pad_to_dim(data["actions"], self.action_dim)
-            inputs["actions"] = actions[:50]
 
         inputs["prompt"] = data.get("prompt", data.get("tasks", " "))
         if "wrench" in data:

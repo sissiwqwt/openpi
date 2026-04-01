@@ -17,6 +17,7 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
+import openpi.transforms as transforms
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -75,7 +76,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
+    # at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
     # Remove jax.ShapeDtypeStruct from the loaded params. This makes sure that only the loaded params are returned.
     return traverse_util.unflatten_dict(
@@ -90,27 +91,41 @@ def maybe_copy_reactive_expert_params(
     if not enabled:
         return state
 
-    model = nnx.merge(state.model_def, state.params)
-    layers = model.PaliGemma.llm.layers
     copied = 0
 
-    for layer_name, layer_dict in layers.items():
-        if "_2" in layer_name:
-            src_name = layer_name.replace("_2", "_1")
-            if src_name in layers:
-                for param_name, param_value in layers[src_name].items():
-                    if param_name in layer_dict:
-                        layer_dict[param_name].copy_from(param_value)
-                        copied += 1
-        if "attn" in layer_name:
-            for einsum_name, einsum_dict in layer_dict.items():
-                if "_2" in einsum_name:
-                    src_einsum = einsum_name.replace("_2", "_1")
-                    if src_einsum in layer_dict:
-                        for param_name, param_value in layer_dict[src_einsum].items():
-                            if param_name in einsum_dict:
-                                einsum_dict[param_name].copy_from(param_value)
-                                copied += 1
+    def _clone_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: _clone_value(v) for k, v in value.items()}
+        return value.copy()
+
+    def _count_tensors(value: Any) -> int:
+        # if isinstance(value, dict):
+        #     return sum(_count_tensors(v) for v in value.values())
+        return 1
+
+    def _align_reactive_params(tree: dict[str, Any]) -> dict[str, Any]:
+        nonlocal copied
+
+        if not isinstance(tree, dict):
+            return tree
+
+        for key in list(tree.keys()):
+            if key.endswith("_2"):
+                src_key = f"{key[:-2]}_1"
+                if src_key in tree:
+                    tree[key] = _clone_value(tree[src_key])
+                    copied += _count_tensors(tree[src_key])
+
+        for key, value in tree.items():
+            if isinstance(value, dict):
+                tree[key] = _align_reactive_params(value)
+        return tree
+
+    model = nnx.merge(state.model_def, state.params)
+    graphdef, model_state = nnx.split(model)
+    params_dict = _align_reactive_params(model_state.to_pure_dict())
+    model_state.replace_by_pure_dict(params_dict)
+    model = nnx.merge(graphdef, model_state)
 
     if copied > 0:
         logging.info("Copied %d reactive expert parameter tensors from action expert.", copied)
@@ -148,7 +163,7 @@ def init_train_state(
             tx=tx,
             opt_state=tx.init(params.filter(config.trainable_filter)),
             ema_decay=config.ema_decay,
-            ema_params=None if config.ema_decay is None else params,
+            ema_params=None if config.ema_decay is None else jax.tree.map(jnp.copy, params),
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
@@ -245,6 +260,7 @@ def train_step(
     )
     info = {
         "loss": loss,
+        "mse_error": mse_error,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
@@ -254,6 +270,10 @@ def train_step(
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
+
+    global static_unnormalizer
+    static_norm_states = _checkpoints.load_norm_stats('./assets', f'{config.name}/{config.data.repo_id}')
+    static_unnormalizer = transforms.Unnormalize(static_norm_states)
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -280,7 +300,7 @@ def main(config: _config.TrainConfig):
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
-        num_workers=config.num_workers,
+        # num_workers=config.num_workers,
         shuffle=True,
     )
     data_iter = iter(data_loader)

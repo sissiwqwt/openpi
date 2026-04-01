@@ -102,6 +102,8 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
+    # If true, will disable syncing the dataset from the Hugging Face Hub. Allows training on local-only datasets.
+    local_files_only: bool = False
 
 
 class GroupFactory(Protocol):
@@ -487,6 +489,47 @@ class LeRobotReactiveFlexivDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=ModelTransformFactory()(model_config),
         )
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotFlexivDataConfig(DataConfigFactory):
+    """Config for loading Flexiv data from a LeRobot dataset."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "wrench": "wrench",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
+            outputs=[flexiv_policy.FlexivOutputs()],
+        )
+
+        delta_action_mask = _transforms.make_bool_mask(6)
+        data_transforms = data_transforms.push(
+            inputs=[_transforms.DeltaActions(delta_action_mask)],
+            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+        )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+    
 
 
 @dataclasses.dataclass(frozen=True)
@@ -910,18 +953,23 @@ class OnlineDaggerTrainConfig:
 
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
-    TrainConfig(
+        TrainConfig(
         name="pi0_reactive_wrench",
         model=pi0_config.Pi0Config(
-            pi05=False,
-            action_horizon=50,
-            reactive_in_use=True,
+            pi05=True,
+            action_horizon=10,
+            reactive_in_use=False,
             use_state=True,
             original_head=False,
+            # paligemma_variant="dummy",
+            # action_expert_variant="dummy",
+            # reactive_action_expert_variant="dummy",
+            # ca_config="dummy",
+            ca_latency=3,
         ),
         data=LeRobotReactiveFlexivDataConfig(
-            repo_id="flexiv/reactive_wrench",
-            base_config=DataConfig(prompt_from_task=True),
+            repo_id="flip_v14",
+            base_config=DataConfig(prompt_from_task=True, local_files_only=True),
         ),
         batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(
@@ -933,7 +981,7 @@ _CONFIGS = [
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         copy_reactive_from_action_expert=True,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/mnt/data/wendi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
         num_train_steps=30_000,
     ),
     TrainConfig(

@@ -29,6 +29,7 @@ class Pi0Config(_model.BaseModelConfig):
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
+    ca_latency: int = None
     max_token_len: int = None  # type: ignore
     async_action_horizon: int = -1
     # Pi05 has two differences from Pi0:

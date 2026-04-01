@@ -60,7 +60,10 @@ def make_reactive_attn_mask(input_mask, ar_mask, spec_modules):
 
     total_len = input_mask.shape[-1]
     state_token_count, action_token_count = spec_modules
-    attn_mask = attn_mask.at[:, -(state_token_count + action_token_count), -2 * (state_token_count + action_token_count) : -(state_token_count + action_token_count)].set(0)
+    if state_token_count > 0:
+        attn_mask = attn_mask.at[:, -(state_token_count + action_token_count), -2 * (state_token_count + action_token_count) : -(state_token_count + action_token_count)].set(0)
+    attn_mask = attn_mask.at[:, :, -(state_token_count + action_token_count):].set(0)
+    attn_mask = attn_mask.at[:, 0:-2 * (state_token_count + action_token_count), -2 * (state_token_count + action_token_count):].set(0)
     for i in range(action_token_count):
         mask_row = jnp.array(
             [
@@ -81,10 +84,10 @@ def make_cross_attn_mask(spec_modules):
     batch_size, s1, s2, s3 = spec_modules
     attn_mask = jnp.zeros((batch_size, 1, s1, s2), dtype=bool)
     for i in range(s1):
-        if s1 == 51:
-            mask_row = jnp.array([1 if k <= ((i - s3 - 1) / 5.0 - 1) else 0 for k in range(s2)])
+        if s1 == s2 + 1:
+            mask_row = jnp.array([1 if k <= (i - s3 - 1) else 0 for k in range(s2)])
         else:
-            mask_row = jnp.array([1 if k <= ((i - s3) / 5.0 - 1) else 0 for k in range(s2)])
+            mask_row = jnp.array([1 if k <= (i - s3) else 0 for k in range(s2)])
         attn_mask = attn_mask.at[:, 0, i].set(mask_row)
     return attn_mask
 
@@ -137,6 +140,7 @@ class Pi0(_model.BaseModel):
         self.use_state = config.use_state
         self.reactive_in_use = config.reactive_in_use
         self.original_head = config.original_head
+        self.ca_latency = config.ca_latency
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
@@ -173,7 +177,7 @@ class Pi0(_model.BaseModel):
 
         model_parts = {"llm": llm, "img": img}
         if config.reactive_in_use:
-            wrench_gru = gru(hidden_size=action_expert_config.width // 2, output_size=action_expert_config.width)
+            wrench_gru = gru(hidden_size=action_expert_config.width // 2, output_size=action_expert_config.width, action_horizon=config.action_horizon)
             wrench_gru.lazy_init(rngs=rngs, method="init")
             model_parts["wrench_gru"] = wrench_gru
         self.PaliGemma = nnx.Dict(**model_parts)
@@ -234,17 +238,19 @@ class Pi0(_model.BaseModel):
         return jnp.concatenate(tokens, axis=1), jnp.concatenate(input_mask, axis=1), jnp.array(ar_mask), adarms_cond
 
     def _cross_context(self, observation: _model.Observation):
+        if not self.ca_latency:
+            raise ValueError("ca_latency must be set")
         batch_size = observation.state.shape[0]
         if (not self.pi05) and self.use_state:
-            cross_special_modules = [batch_size, 51, 50, 3]
-            q_len = 51
+            cross_special_modules = [batch_size, self.action_horizon + 1, self.action_horizon, self.ca_latency]
+            q_len = self.action_horizon + 1
         else:
-            cross_special_modules = [batch_size, 50, 50, 3]
-            q_len = 50
+            cross_special_modules = [batch_size, self.action_horizon, self.action_horizon, self.ca_latency]
+            q_len = self.action_horizon
         cross_attn_mask = make_cross_attn_mask(cross_special_modules)
         cross_positions = [
             jnp.cumsum(jnp.ones((batch_size, q_len), dtype=jnp.int32), axis=1) - 1,
-            jnp.cumsum(jnp.ones((batch_size, 50), dtype=jnp.int32), axis=1) - 1,
+            jnp.cumsum(jnp.ones((batch_size, self.action_horizon), dtype=jnp.int32), axis=1) - 1,
         ]
         return cross_attn_mask, cross_positions
 
@@ -308,7 +314,7 @@ class Pi0(_model.BaseModel):
 
         input_mask = jnp.concatenate([prefix_mask, suffix_mask, reacfix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask, reacfix_ar_mask], axis=0)
-        special_modules = [1, 50] if ((not self.pi05) and self.use_state) else [0, 50]
+        special_modules = [1, self.action_horizon] if ((not self.pi05) and self.use_state) else [0, self.action_horizon]
         attn_mask = make_reactive_attn_mask(input_mask, ar_mask, special_modules)
         positions = jnp.cumsum(input_mask, axis=1) - 1
         positions = positions.at[:, -(special_modules[0] + special_modules[1]) :].set(
@@ -462,7 +468,7 @@ class Pi0(_model.BaseModel):
 
             input_mask = jnp.concatenate([prefix_mask, suffix_mask, reacfix_mask], axis=1)
             ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask, reacfix_ar_mask], axis=0)
-            special_modules = [1, 50] if ((not self.pi05) and self.use_state) else [0, 50]
+            special_modules = [1, self.action_horizon] if ((not self.pi05) and self.use_state) else [0, self.action_horizon]
             full_attn_mask = make_reactive_attn_mask(input_mask, ar_mask, special_modules)[
                 :, -suffix_tokens.shape[1] - reacfix_tokens.shape[1] :, :
             ]
