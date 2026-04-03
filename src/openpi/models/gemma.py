@@ -248,6 +248,61 @@ class Attention(nn.Module):
 
         return out, (k, v)
 
+@at.typecheck
+class CrossAttention(nn.Module):
+    """CrossAttention module."""
+
+    cross_config: Config
+
+    @nn.compact
+    def __call__(self, cross_xs, positions, attn_mask):
+        q, kv = cross_xs
+        if q is None or kv is None:
+            return q
+        q_einsum = lora.Einsum(
+            shape=(self.cross_config.num_heads, self.cross_config.width, self.cross_config.head_dim),
+            name="cross_q_einsum",
+            init_fn=nn.initializers.lecun_normal(in_axis=-2, out_axis=-1, batch_axis=(0,)),
+            lora_config=self.cross_config.lora_configs.get("attn"),
+        )
+        q = q_einsum("BTD,NDH->BTNH", q)
+        kv_einsum = lora.Einsum(
+            shape=(2, self.cross_config.num_kv_heads, self.cross_config.width, self.cross_config.head_dim),
+            name="cross_kv_einsum",
+            init_fn=nn.initializers.lecun_normal(in_axis=-2, out_axis=-1, batch_axis=(0, 1)),
+            lora_config=self.cross_config.lora_configs.get("attn"),
+        )
+        k, v = kv_einsum("BSD,2KDH->2BSKH", kv)
+        q = _apply_rope(q, positions=positions[0])
+        q *= self.cross_config.head_dim ** -0.5
+        k = _apply_rope(k, positions=positions[1])
+
+        # should still be half-precision here (if input was half-precision)
+        assert q.dtype == k.dtype == v.dtype
+        q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.cross_config.num_kv_heads)
+        logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
+        if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
+            raise ValueError(
+                f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
+            )
+
+        # big_neg = jnp.finfo(logits.dtype).min
+        big_neg = -2.3819763e38  # See gemma/modules.py
+        masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
+        row_mask = jnp.all(~attn_mask, axis=-1, keepdims=True)
+        masked_logits = jnp.where(row_mask[:, :, None, :, :], -jnp.inf, masked_logits)
+        probs = jax.nn.softmax(masked_logits, axis=-1).astype(q.dtype)
+        probs = jnp.nan_to_num(probs, nan=0.0)
+        encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
+        encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
+        out_einsum = lora.Einsum(
+            shape=(self.cross_config.num_heads, self.cross_config.head_dim, self.cross_config.width),
+            name="cross_attn_vec_einsum",
+            init_fn=nn.initializers.zeros,
+            lora_config=self.cross_config.lora_configs.get("attn"),
+        )
+        return out_einsum("BTNH,NHD->BTD", encoded)
+
 
 @at.typecheck
 class FeedForward(nn.Module):
@@ -285,12 +340,12 @@ class Block(nn.Module):
     """Transformer block."""
 
     configs: tuple[Config, ...]
-
+    cross_config: Config
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()
 
     @nn.compact
-    def __call__(self, xs, kv_cache, positions, attn_mask, adarms_cond, deterministic=True):  # noqa: FBT002
+    def __call__(self, xs, kv_cache, positions, attn_mask, adarms_cond, memory, cross_positions, cross_attn_mask, deterministic=True):  # noqa: FBT002
         xs = sharding.activation_sharding_constraint(xs)
         drop = nn.Dropout(self.dropout, self.dropout_bdims) if self.dropout else lambda x, _: x
 
@@ -311,16 +366,26 @@ class Block(nn.Module):
         xs = [_gated_residual(x, y, gate) for x, y, gate in zip(xs, post_attn, gates, strict=True)]
         xs = sharding.activation_sharding_constraint(xs)
 
+        pre_cross_attn = []
+        for i, x in enumerate([xs[-1], memory]):
+            if x is not None:
+                x, _ = RMSNorm(name=_name("pre_cross_attention_norm", i))(x, None)  # noqa: PLW2901
+            pre_cross_attn.append(x)
+        pre_cross_attn = sharding.activation_sharding_constraint(pre_cross_attn)
+        cross_attn = CrossAttention(cross_config=self.cross_config, name="cross_attn")
+        post_cross_attn = cross_attn(pre_cross_attn, cross_positions, cross_attn_mask)
+        xs[-1] = jax.tree.map(lambda x, y: x + y, xs[-1], post_cross_attn)
+        xs = sharding.activation_sharding_constraint(xs)
+
         out = []
         gates = []
         for i, (x, config) in enumerate(zip(xs, self.configs, strict=True)):
             if x is not None:
                 x, gate = RMSNorm(name=_name("pre_ffw_norm", i))(x, adarms_cond[i])  # noqa: PLW2901
-                x = lora.FeedForward(  # noqa: PLW2901
+                x = FeedForward(  # noqa: PLW2901
                     features=config.width,
                     hidden_dim=config.mlp_dim,
                     name=_name("mlp", i),
-                    lora_config=config.lora_configs.get("ffn"),
                 )(x)
             out.append(x)
             gates.append(gate if x is not None else None)
@@ -341,6 +406,7 @@ class Module(nn.Module):
     """Transformer model, supporting a mixture of different weights for different tokens."""
 
     configs: Sequence[Config]  # list of configs, one for each expert
+    cross_config: Config  # config for cross-attention module
     embed_dtype: str
 
     dropout: float = 0.0
@@ -359,25 +425,20 @@ class Module(nn.Module):
         block_cls = nn.remat(
             Block,
             prevent_cse=False,
-            static_argnums=(5,),  # 0=self, 6=deterministic
+            static_argnums=(9,),  # 0=self, 9=deterministic
             policy=jax.checkpoint_policies.nothing_saveable,
         )
         self.layers = nn.scan(
             block_cls,
             variable_axes={"params": 0},
             split_rngs={"params": True, "dropout": True},
-            in_axes=(
-                0,
-                nn.broadcast,
-                nn.broadcast,
-                nn.broadcast,
-                nn.broadcast,
-            ),  # 0=kv_cache, 1=positions, 2=mask, 3=adarms_cond, 4=deterministic
+            in_axes=(0, nn.broadcast, nn.broadcast, nn.broadcast, nn.broadcast, nn.broadcast, nn.broadcast, nn.broadcast),
             length=self.configs[0].depth,
         )(
             configs=self.configs,
             dropout=self.dropout,
             dropout_bdims=self.dropout_bdims,
+            cross_config=self.cross_config,
         )
         self.final_norms = [RMSNorm(name=_name("final_norm", i)) for i in range(len(self.configs))]
 
@@ -392,6 +453,9 @@ class Module(nn.Module):
         embedded: Sequence[at.Float[at.Array, "b _t _d"] | None],
         positions: at.Int[at.Array, "b t"],
         mask: at.Bool[at.Array, "b t s"],
+        memory,
+        cross_positions,
+        cross_attn_mask,
         adarms_cond: Sequence[at.Float[at.Array, "b _d"] | None] | None = None,
         *,
         kv_cache: KVCache | None = None,
@@ -402,7 +466,9 @@ class Module(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic)
+        embedded, kv_cache = self.layers(
+            embedded, kv_cache, positions, mask, adarms_cond, memory, cross_positions, cross_attn_mask, deterministic
+        )
 
         assert all(e.dtype == jnp.dtype(self.embed_dtype) for e in embedded if e is not None)
 
@@ -414,10 +480,13 @@ class Module(nn.Module):
         """Convenience method for initializing all parameters, necessary due to the quirks of linen."""
         self.embed(jnp.zeros((1, 1), dtype=jnp.int32))
         self(
-            [jnp.zeros((1, 1, c.width)) for c in self.configs],
+            [jnp.zeros((1, 1, c.width), dtype=jnp.bfloat16) for c in self.configs],
             jnp.zeros((1, len(self.configs)), dtype=jnp.int32),
             jnp.zeros((1, len(self.configs), len(self.configs)), dtype=bool),
-            adarms_cond=[jnp.zeros((1, c.width)) if u else None for u, c in zip(use_adarms, self.configs, strict=True)],
+            jnp.zeros((1, 1, self.cross_config.width), dtype=jnp.bfloat16),
+            jnp.zeros((1, 1), dtype=jnp.int32),
+            jnp.zeros((1, 1, 1, 1), dtype=bool),
+            [jnp.zeros((1, c.width)) if u else None for u, c in zip(use_adarms, self.configs, strict=True)],
         )
 
 
