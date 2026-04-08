@@ -102,8 +102,6 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
-    # If true, will disable syncing the dataset from the Hugging Face Hub. Allows training on local-only datasets.
-    local_files_only: bool = False
 
 
 class GroupFactory(Protocol):
@@ -427,6 +425,7 @@ class LeRobotBimanualiPhoneFlexivDataConfig(DataConfigFactory):
 class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
 
     extra_delta_transform: bool = True
+    use_wrench: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
@@ -438,6 +437,7 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
                         "observation/left_wrist_image": "left_wrist_img",
                         "actions": "actions",
                         "prompt": "task",
+                        "wrench": "left_wrench",
                     }
                 )
             ]
@@ -454,6 +454,7 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
             )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
+            action_sequence_keys=("actions", "left_wrench",) if self.use_wrench else ("actions",),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -484,7 +485,7 @@ class LeRobotReactiveFlexivDataConfig(DataConfigFactory):
         )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            action_sequence_keys=("actions", "wrench"),
+            action_sequence_keys=("actions", "left_wrench"),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=ModelTransformFactory()(model_config),
@@ -556,7 +557,7 @@ class LeRobotReactiveFlexivXYZDataConfig(DataConfigFactory):
         )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            action_sequence_keys=("actions", "wrench"),
+            action_sequence_keys=("actions", "left_wrench"),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=ModelTransformFactory()(model_config),
@@ -863,6 +864,9 @@ class TrainConfig:
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
 
+    # If true, will use wrench in online dataset
+    online_use_wrench: bool = False
+
     # If the value is greater than 1, FSDP will be enabled and shard across number of specified devices; overall
     # device memory will be reduced but training could potentially be slower.
     # eg. if total device is 4 and fsdp devices is 2; then the model will shard to 2 devices and run
@@ -930,6 +934,8 @@ class OnlineDaggerTrainConfig:
     task_description: str = ""
     # Features configuration (if None, will be inferred from offline dataset)
     features: dict | None = None
+    # If true, will use wrench in online dataset
+    online_use_wrench: bool = False
     # zarr configs
     use_absolute_action: bool = True
     action_type: str = "left_arm_6DOF_gripper_width"

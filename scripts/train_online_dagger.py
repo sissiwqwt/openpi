@@ -334,6 +334,8 @@ def main(args: _config.OnlineDaggerTrainConfig):
         )
     if args.save_interval is not None:
         config = dataclasses.replace(config, save_interval=args.save_interval)
+    if args.online_use_wrench:
+        config = dataclasses.replace(config, online_use_wrench=True)
 
     # Use online dagger config directly from args
     online_config = args

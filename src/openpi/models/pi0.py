@@ -258,9 +258,11 @@ class Pi0(_model.BaseModel):
         if observation.wrench is None:
             batch_size = observation.state.shape[0]
             wrench = jnp.zeros((batch_size, self.action_horizon, 6), dtype=observation.state.dtype)
+            wrench_mask = jnp.zeros((batch_size,), dtype=jnp.bool_)
         else:
             wrench = observation.wrench
-        return self.PaliGemma.wrench_gru(wrench)
+            wrench_mask = observation.wrench_mask
+        return self.PaliGemma.wrench_gru(wrench) * wrench_mask[:, None, None]
 
     @override
     def compute_loss(
