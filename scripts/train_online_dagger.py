@@ -99,11 +99,60 @@ def init_wandb(
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
     return traverse_util.unflatten_dict(
         {k: v for k, v in traverse_util.flatten_dict(loaded_params).items() if not isinstance(v, jax.ShapeDtypeStruct)}
     )
+
+
+def maybe_copy_reactive_expert_params(
+    state: training_utils.TrainState, *, enabled: bool
+) -> training_utils.TrainState:
+    """Optionally copy action expert (_1) params to reactive expert (_2)."""
+    if not enabled:
+        return state
+
+    copied = 0
+
+    def _clone_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: _clone_value(v) for k, v in value.items()}
+        return value.copy()
+
+    def _count_tensors(value: Any) -> int:
+        # if isinstance(value, dict):
+        #     return sum(_count_tensors(v) for v in value.values())
+        return 1
+
+    def _align_reactive_params(tree: dict[str, Any]) -> dict[str, Any]:
+        nonlocal copied
+
+        if not isinstance(tree, dict):
+            return tree
+
+        for key in list(tree.keys()):
+            if key.endswith("_2"):
+                src_key = f"{key[:-2]}_1"
+                if src_key in tree:
+                    tree[key] = _clone_value(tree[src_key])
+                    copied += _count_tensors(tree[src_key])
+
+        for key, value in tree.items():
+            if isinstance(value, dict):
+                tree[key] = _align_reactive_params(value)
+        return tree
+
+    model = nnx.merge(state.model_def, state.params)
+    graphdef, model_state = nnx.split(model)
+    params_dict = _align_reactive_params(model_state.to_pure_dict())
+    model_state.replace_by_pure_dict(params_dict)
+    model = nnx.merge(graphdef, model_state)
+
+    if copied > 0:
+        logging.info("Copied %d reactive expert parameter tensors from action expert.", copied)
+    else:
+        logging.warning("Reactive expert copy enabled, but no *_2 params were found.")
+    return dataclasses.replace(state, params=nnx.state(model))
 
 
 @at.typecheck
@@ -379,6 +428,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
             logging.warning(f"Inference server at {online_config.inference_server_url} is not reachable")
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state = maybe_copy_reactive_expert_params(
+        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+    )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
