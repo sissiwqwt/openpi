@@ -14,6 +14,7 @@ def make_single_iphone_flexiv_example() -> dict:
         "observation/left_wrist_image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "actions": np.random.rand(7),
         "prompt": "do something",
+        "wrench": np.random.rand(6),
     }
 
 
@@ -64,6 +65,9 @@ class SingleiPhoneFlexivInputs(transforms.DataTransformFn):
 
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
+        
+        if "wrench" in data:
+            inputs["wrench"] = data["wrench"]
 
         return inputs
 
