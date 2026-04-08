@@ -22,14 +22,14 @@ class Pi0Config(_model.BaseModelConfig):
     action_expert_variant: _gemma.Variant = "gemma_300m"
     reactive_in_use: bool = False
     reactive_action_expert_variant: _gemma.Variant = "gemma_300m"
-    ca_config: _gemma.Variant = "gemma_300m"
+    cross_attention_config: _gemma.Variant = "gemma_300m"
     original_head: bool = False
     use_state: bool = True
 
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
-    ca_latency: int = 0
+    cross_attention_latency: int = 0
     max_token_len: int = None  # type: ignore
     async_action_horizon: int = -1
     # Pi05 has two differences from Pi0:

@@ -124,13 +124,19 @@ def save_attn_mask(attn_mask, file_path="attn_mask.png"):
 
 @at.typecheck
 def posemb_sincos(
-    pos: jax.Array, embedding_dim: int, min_period: float, max_period: float
-) -> jax.Array:
+    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
+) -> at.Float[at.Array, "b {embedding_dim}"]:
+    """Computes sine-cosine positional embedding vectors for scalar positions."""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
-    sinusoid_input = jnp.einsum("i,j->ij", pos, 1.0 / period * 2 * jnp.pi, precision=jax.lax.Precision.HIGHEST)
+    sinusoid_input = jnp.einsum(
+        "i,j->ij",
+        pos,
+        1.0 / period * 2 * jnp.pi,
+        precision=jax.lax.Precision.HIGHEST,
+    )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 class Pi0(_model.BaseModel):
@@ -140,11 +146,11 @@ class Pi0(_model.BaseModel):
         self.use_state = config.use_state
         self.reactive_in_use = config.reactive_in_use
         self.original_head = config.original_head
-        self.ca_latency = config.ca_latency
+        self.cross_attention_latency = config.cross_attention_latency
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
-        cross_config = _gemma.get_config(config.ca_config)
+        cross_config = _gemma.get_config(config.cross_attention_config)
 
         llm_configs = [paligemma_config, action_expert_config]
         if config.reactive_in_use:
@@ -194,23 +200,49 @@ class Pi0(_model.BaseModel):
         self.deterministic = True
 
     @at.typecheck
-    def embed_prefix(self, obs: _model.Observation):
-        input_mask, ar_mask, tokens = [], [], []
+    def embed_prefix(
+        self, obs: _model.Observation
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        # embed images
         for name in obs.images:
             image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
             tokens.append(image_tokens)
-            input_mask.append(einops.repeat(obs.image_masks[name], "b -> b s", s=image_tokens.shape[1]))
+            input_mask.append(
+                einops.repeat(
+                    obs.image_masks[name],
+                    "b -> b s",
+                    s=image_tokens.shape[1],
+                )
+            )
+            # image tokens attend to each other
             ar_mask += [False] * image_tokens.shape[1]
+        # add language (aka tokenized inputs)
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
             tokens.append(tokenized_inputs)
             input_mask.append(obs.tokenized_prompt_mask)
+            # full attention between image and language inputs
             ar_mask += [False] * tokenized_inputs.shape[1]
-        return jnp.concatenate(tokens, axis=1), jnp.concatenate(input_mask, axis=1), jnp.array(ar_mask)
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask
 
     @at.typecheck
-    def embed_suffix(self, obs: _model.Observation, noisy_actions: _model.Actions, timestep):
-        input_mask, ar_mask, tokens = [], [], []
+    def embed_suffix(
+        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+    ) -> tuple[
+        at.Float[at.Array, "b s emb"],
+        at.Bool[at.Array, "b s"],
+        at.Bool[at.Array, " s"],
+        at.Float[at.Array, "b emb"] | None,
+    ]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
         if not self.pi05 and self.use_state:
             state_token = self.state_proj(obs.state)[:, None, :]
             tokens.append(state_token)
@@ -220,14 +252,19 @@ class Pi0(_model.BaseModel):
         action_tokens = self.action_in_proj(noisy_actions)
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
-            time_emb = nnx.swish(self.time_mlp_out(nnx.swish(self.time_mlp_in(time_emb))))
+            time_emb = self.time_mlp_in(time_emb)
+            time_emb = nnx.swish(time_emb)
+            time_emb = self.time_mlp_out(time_emb)
+            time_emb = nnx.swish(time_emb)
             action_expert_tokens = action_tokens
             adarms_cond = time_emb
         else:
             time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
-            action_time_tokens = nnx.swish(self.action_time_mlp_in(action_time_tokens))
-            action_expert_tokens = nnx.swish(self.action_time_mlp_out(action_time_tokens))
+            action_time_tokens = self.action_time_mlp_in(action_time_tokens)
+            action_time_tokens = nnx.swish(action_time_tokens)
+            action_time_tokens = self.action_time_mlp_out(action_time_tokens)
+            action_expert_tokens = action_time_tokens
             adarms_cond = None
         tokens.append(action_expert_tokens)
         input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
@@ -235,17 +272,20 @@ class Pi0(_model.BaseModel):
             ar_mask += [True] + ([False] * (self.action_horizon - 1))
         else:
             ar_mask += [False] * self.action_horizon
-        return jnp.concatenate(tokens, axis=1), jnp.concatenate(input_mask, axis=1), jnp.array(ar_mask), adarms_cond
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask, adarms_cond
 
     def _cross_context(self, observation: _model.Observation):
-        if not self.ca_latency:
-            raise ValueError("ca_latency must be set")
+        if not self.cross_attention_latency:
+            raise ValueError("cross_attention_latency must be set")
         batch_size = observation.state.shape[0]
         if (not self.pi05) and self.use_state:
-            cross_special_modules = [batch_size, self.action_horizon + 1, self.action_horizon, self.ca_latency]
+            cross_special_modules = [batch_size, self.action_horizon + 1, self.action_horizon, self.cross_attention_latency]
             q_len = self.action_horizon + 1
         else:
-            cross_special_modules = [batch_size, self.action_horizon, self.action_horizon, self.ca_latency]
+            cross_special_modules = [batch_size, self.action_horizon, self.action_horizon, self.cross_attention_latency]
             q_len = self.action_horizon
         cross_attn_mask = make_cross_attn_mask(cross_special_modules)
         cross_positions = [

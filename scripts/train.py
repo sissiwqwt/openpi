@@ -17,7 +17,6 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
-import openpi.transforms as transforms
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -29,7 +28,6 @@ import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 from openpi.training.trajectory_visualizer import maybe_save_training_trajectories
 
-static_unnormalizer = None
 
 def init_logging():
     """Custom logging format for better readability."""
@@ -76,7 +74,6 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    # at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
     # Remove jax.ShapeDtypeStruct from the loaded params. This makes sure that only the loaded params are returned.
     return traverse_util.unflatten_dict(
@@ -163,7 +160,7 @@ def init_train_state(
             tx=tx,
             opt_state=tx.init(params.filter(config.trainable_filter)),
             ema_decay=config.ema_decay,
-            ema_params=None if config.ema_decay is None else jax.tree.map(jnp.copy, params),
+            ema_params=None if config.ema_decay is None else params,
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
@@ -206,15 +203,6 @@ def train_step(
     
     observation, actions = batch
     model = nnx.merge(state.model_def, state.params)
-
-    sampled_actions = model.sample_actions(
-        jax.random.key(config.seed), observation
-    )
-    global static_unnormalizer
-    sampled_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(sampled_actions)))
-    real_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(actions)))
-    all_actions = [sampled_actions, real_actions]
-    mse_error = 1e3*jnp.mean(jnp.square(sampled_actions - real_actions))
 
     model.train()
 
@@ -260,7 +248,6 @@ def train_step(
     )
     info = {
         "loss": loss,
-        "mse_error": mse_error,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
@@ -270,10 +257,6 @@ def train_step(
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
-
-    global static_unnormalizer
-    static_norm_states = _checkpoints.load_norm_stats('./assets', f'{config.name}/{config.data.repo_id}')
-    static_unnormalizer = transforms.Unnormalize(static_norm_states)
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -300,7 +283,7 @@ def main(config: _config.TrainConfig):
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
-        # num_workers=config.num_workers,
+        num_workers=config.num_workers,
         shuffle=True,
     )
     data_iter = iter(data_loader)
