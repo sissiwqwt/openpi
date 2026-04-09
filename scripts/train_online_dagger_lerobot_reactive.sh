@@ -3,8 +3,8 @@
 # Experiment configs
 USED_GPUS=1,2,3,4
 CONFIG_NAME=pi05_iPhoneSingle_towelv10_200_reactive
-EXP_NAME=towelv10_200_reactive_run1
-INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv10_200/towelv10_200_run1/29999/params"
+EXP_NAME=towelv11_100_online_run1
+INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv11_100/towelv11_100_run1/29999/params"
 # assert is an existing directory
 if [ ! -d "${INIT_CHECKPOINT}" ]; then
     echo "INIT_CHECKPOINT is not an existing directory"
