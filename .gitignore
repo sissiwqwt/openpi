@@ -4,11 +4,6 @@ checkpoints/
 data/
 wandb/
 
-assets
-checkpoints
-data
-.vscode
-
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

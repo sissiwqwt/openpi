@@ -11,14 +11,9 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
-from openpi.models.gru import GRUNetwork as gru
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
-import openpi.shared.nnx_utils as nnx_utils
-from PIL import Image, ImageDraw, ImageFont
-import numpy as np
-
 
 logger = logging.getLogger("openpi")
 
@@ -53,117 +48,40 @@ def make_attn_mask(input_mask, mask_ar):
     return jnp.logical_and(attn_mask, valid_mask)
 
 
-def make_reactive_attn_mask(input_mask, ar_mask, spec_modules):
-    mask_ar = jnp.broadcast_to(ar_mask, input_mask.shape)
-    cumsum = jnp.cumsum(mask_ar, axis=1)
-    attn_mask = cumsum[:, None, :] <= cumsum[:, :, None]
-
-    total_len = input_mask.shape[-1]
-    state_token_count, action_token_count = spec_modules
-    if state_token_count > 0:
-        attn_mask = attn_mask.at[:, -(state_token_count + action_token_count), -2 * (state_token_count + action_token_count) : -(state_token_count + action_token_count)].set(0)
-    attn_mask = attn_mask.at[:, :, -(state_token_count + action_token_count):].set(0)
-    attn_mask = attn_mask.at[:, 0:-2 * (state_token_count + action_token_count), -2 * (state_token_count + action_token_count):].set(0)
-    for i in range(action_token_count):
-        mask_row = jnp.array(
-            [
-                1
-                if k < (total_len - 2 * (state_token_count + action_token_count))
-                or (k >= total_len - (state_token_count + action_token_count + i) and k < total_len - i)
-                else 0
-                for k in range(total_len)
-            ]
-        )
-        attn_mask = attn_mask.at[:, -i - 1].set(mask_row)
-
-    valid_mask = input_mask[:, None, :] * input_mask[:, :, None]
-    return jnp.logical_and(attn_mask, valid_mask)
-
-
-def make_cross_attn_mask(spec_modules):
-    batch_size, s1, s2, s3 = spec_modules
-    attn_mask = jnp.zeros((batch_size, 1, s1, s2), dtype=bool)
-    for i in range(s1):
-        if s1 == s2 + 1:
-            mask_row = jnp.array([1 if k <= (i - s3 - 1) else 0 for k in range(s2)])
-        else:
-            mask_row = jnp.array([1 if k <= (i - s3) else 0 for k in range(s2)])
-        attn_mask = attn_mask.at[:, 0, i].set(mask_row)
-    return attn_mask
-
-def save_attn_mask(attn_mask, file_path="attn_mask.png"):
-    np_attn_mask = jax.device_get(attn_mask)
-    
-    img_array = np.where(np_attn_mask, 0, 255).astype(np.uint8)
-    
-    img = Image.fromarray(img_array, mode='L').convert("RGB")
-    
-    draw = ImageDraw.Draw(img)
-    
-    height, width = img_array.shape
-    
-    row_interval = 20
-    col_interval = 20
-    
-    try:
-        font = ImageFont.truetype("arial.ttf", size=5)
-    except IOError:
-        font = ImageFont.load_default()
-
-    for x in range(0, width, col_interval):
-        column = img_array[:, x]
-        changes = np.where(column[:-1] != column[1:])[0] + 1  # +1是变化发生的位置
-        for y in changes:
-            draw.point((x + 0.5, y + 0.5), fill=(255, 0, 0))
-            draw.text((x, y), f"{y}", fill=(0, 0, 255), font=font)
-    
-    img.save(file_path)
-
-    return None
-
-
 @at.typecheck
 def posemb_sincos(
-    pos: jax.Array, embedding_dim: int, min_period: float, max_period: float
-) -> jax.Array:
+    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
+) -> at.Float[at.Array, "b {embedding_dim}"]:
+    """Computes sine-cosine positional embedding vectors for scalar positions."""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
+
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
-    sinusoid_input = jnp.einsum("i,j->ij", pos, 1.0 / period * 2 * jnp.pi, precision=jax.lax.Precision.HIGHEST)
+    sinusoid_input = jnp.einsum(
+        "i,j->ij",
+        pos,
+        1.0 / period * 2 * jnp.pi,
+        precision=jax.lax.Precision.HIGHEST,
+    )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
+
 
 class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
-        self.use_state = config.use_state
-        self.reactive_in_use = config.reactive_in_use
-        self.original_head = config.original_head
-        self.ca_latency = config.ca_latency
-
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
-        cross_config = _gemma.get_config(config.ca_config)
-
-        llm_configs = [paligemma_config, action_expert_config]
-        if config.reactive_in_use:
-            llm_configs.append(_gemma.get_config(config.reactive_action_expert_variant))
-
+        # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
-                configs=llm_configs,
-                cross_config=cross_config,
+                configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
                 adarms=config.pi05,
             )
         )
-        if config.pi05:
-            use_adarms = [False, True, True] if config.reactive_in_use else [False, True]
-        else:
-            use_adarms = [False, False, False] if config.reactive_in_use else [False, False]
-        llm.lazy_init(rngs=rngs, method="init", use_adarms=use_adarms)
-
+        llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])
         img = nnx_bridge.ToNNX(
             _siglip.Module(
                 num_classes=paligemma_config.width,
@@ -174,14 +92,7 @@ class Pi0(_model.BaseModel):
             )
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
-
-        model_parts = {"llm": llm, "img": img}
-        if config.reactive_in_use:
-            wrench_gru = gru(hidden_size=action_expert_config.width // 2, output_size=action_expert_config.width, action_horizon=config.action_horizon)
-            wrench_gru.lazy_init(rngs=rngs, method="init")
-            model_parts["wrench_gru"] = wrench_gru
-        self.PaliGemma = nnx.Dict(**model_parts)
-
+        self.PaliGemma = nnx.Dict(llm=llm, img=img)
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         if config.pi05:
             self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
@@ -191,149 +102,120 @@ class Pi0(_model.BaseModel):
             self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+
+        # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
 
     @at.typecheck
-    def embed_prefix(self, obs: _model.Observation):
-        input_mask, ar_mask, tokens = [], [], []
+    def embed_prefix(
+        self, obs: _model.Observation
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        # embed images
         for name in obs.images:
             image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+
             tokens.append(image_tokens)
-            input_mask.append(einops.repeat(obs.image_masks[name], "b -> b s", s=image_tokens.shape[1]))
+            input_mask.append(
+                einops.repeat(
+                    obs.image_masks[name],
+                    "b -> b s",
+                    s=image_tokens.shape[1],
+                )
+            )
+            # image tokens attend to each other
             ar_mask += [False] * image_tokens.shape[1]
+
+        # add language (aka tokenized inputs)
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
             tokens.append(tokenized_inputs)
             input_mask.append(obs.tokenized_prompt_mask)
+            # full attention between image and language inputs
             ar_mask += [False] * tokenized_inputs.shape[1]
-        return jnp.concatenate(tokens, axis=1), jnp.concatenate(input_mask, axis=1), jnp.array(ar_mask)
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask
 
     @at.typecheck
-    def embed_suffix(self, obs: _model.Observation, noisy_actions: _model.Actions, timestep):
-        input_mask, ar_mask, tokens = [], [], []
-        if not self.pi05 and self.use_state:
+    def embed_suffix(
+        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+    ) -> tuple[
+        at.Float[at.Array, "b s emb"],
+        at.Bool[at.Array, "b s"],
+        at.Bool[at.Array, " s"],
+        at.Float[at.Array, "b emb"] | None,
+    ]:
+        input_mask = []
+        ar_mask = []
+        tokens = []
+        if not self.pi05:
+            # add a single state token
             state_token = self.state_proj(obs.state)[:, None, :]
             tokens.append(state_token)
             input_mask.append(jnp.ones((obs.state.shape[0], 1), dtype=jnp.bool_))
+            # image/language inputs do not attend to state or actions
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
+        # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
-            time_emb = nnx.swish(self.time_mlp_out(nnx.swish(self.time_mlp_in(time_emb))))
+            # time MLP (for adaRMS)
+            time_emb = self.time_mlp_in(time_emb)
+            time_emb = nnx.swish(time_emb)
+            time_emb = self.time_mlp_out(time_emb)
+            time_emb = nnx.swish(time_emb)
             action_expert_tokens = action_tokens
             adarms_cond = time_emb
         else:
+            # mix timestep + action information using an MLP (no adaRMS)
             time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
-            action_time_tokens = nnx.swish(self.action_time_mlp_in(action_time_tokens))
-            action_expert_tokens = nnx.swish(self.action_time_mlp_out(action_time_tokens))
+            action_time_tokens = self.action_time_mlp_in(action_time_tokens)
+            action_time_tokens = nnx.swish(action_time_tokens)
+            action_time_tokens = self.action_time_mlp_out(action_time_tokens)
+            action_expert_tokens = action_time_tokens
             adarms_cond = None
         tokens.append(action_expert_tokens)
         input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
-        if not self.pi05 and self.use_state:
-            ar_mask += [True] + ([False] * (self.action_horizon - 1))
-        else:
-            ar_mask += [False] * self.action_horizon
-        return jnp.concatenate(tokens, axis=1), jnp.concatenate(input_mask, axis=1), jnp.array(ar_mask), adarms_cond
-
-    def _cross_context(self, observation: _model.Observation):
-        if not self.ca_latency:
-            raise ValueError("ca_latency must be set")
-        batch_size = observation.state.shape[0]
-        if (not self.pi05) and self.use_state:
-            cross_special_modules = [batch_size, self.action_horizon + 1, self.action_horizon, self.ca_latency]
-            q_len = self.action_horizon + 1
-        else:
-            cross_special_modules = [batch_size, self.action_horizon, self.action_horizon, self.ca_latency]
-            q_len = self.action_horizon
-        cross_attn_mask = make_cross_attn_mask(cross_special_modules)
-        cross_positions = [
-            jnp.cumsum(jnp.ones((batch_size, q_len), dtype=jnp.int32), axis=1) - 1,
-            jnp.cumsum(jnp.ones((batch_size, self.action_horizon), dtype=jnp.int32), axis=1) - 1,
-        ]
-        return cross_attn_mask, cross_positions
-
-    def _get_wrench_memory(self, observation: _model.Observation):
-        if observation.wrench is None:
-            batch_size = observation.state.shape[0]
-            wrench = jnp.zeros((batch_size, self.action_horizon, 6), dtype=observation.state.dtype)
-        else:
-            wrench = observation.wrench
-        return self.PaliGemma.wrench_gru(wrench)
+        # image/language/state inputs do not attend to action tokens
+        ar_mask += [True] + ([False] * (self.action_horizon - 1))
+        tokens = jnp.concatenate(tokens, axis=1)
+        input_mask = jnp.concatenate(input_mask, axis=1)
+        ar_mask = jnp.array(ar_mask)
+        return tokens, input_mask, ar_mask, adarms_cond
 
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
-        if not self.reactive_in_use:
-            preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-            observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
-            batch_shape = actions.shape[:-2]
-            noise = jax.random.normal(noise_rng, actions.shape)
-            time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
-            x_t = time[..., None, None] * noise + (1 - time[..., None, None]) * actions
-            u_t = noise - actions
-            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
-            input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
-            ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
-            attn_mask = make_attn_mask(input_mask, ar_mask)
-            positions = jnp.cumsum(input_mask, axis=1) - 1
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [prefix_tokens, suffix_tokens],
-                mask=attn_mask,
-                positions=positions,
-                adarms_cond=[None, adarms_cond],
-                memory=None,
-                cross_positions=[jnp.zeros((observation.state.shape[0], 1), dtype=jnp.int32)] * 2,
-                cross_attn_mask=jnp.zeros((observation.state.shape[0], 1, 1, 1), dtype=bool),
-            )
-            del prefix_out
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-            return jnp.mean(jnp.square(v_t - u_t), axis=-1)
-
-        preprocess_rng, noise_rng, time_rng, reac_noise_rng = jax.random.split(rng, 4)
+        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
-        wrench_memory = self._get_wrench_memory(observation)
-        cross_attn_mask, cross_positions = self._cross_context(observation)
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
-        reac_noise = jax.random.normal(reac_noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
-        reac_x_t = time_expanded * reac_noise + (1 - time_expanded) * actions
-        reac_u_t = reac_noise - actions
 
+        # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
-        reacfix_tokens, reacfix_mask, reacfix_ar_mask, reac_adarms_cond = self.embed_suffix(observation, reac_x_t, time)
-
-        input_mask = jnp.concatenate([prefix_mask, suffix_mask, reacfix_mask], axis=1)
-        ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask, reacfix_ar_mask], axis=0)
-        special_modules = [1, self.action_horizon] if ((not self.pi05) and self.use_state) else [0, self.action_horizon]
-        attn_mask = make_reactive_attn_mask(input_mask, ar_mask, special_modules)
+        input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
+        ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
+        attn_mask = make_attn_mask(input_mask, ar_mask)
         positions = jnp.cumsum(input_mask, axis=1) - 1
-        positions = positions.at[:, -(special_modules[0] + special_modules[1]) :].set(
-            positions[:, -2 * (special_modules[0] + special_modules[1]) : -(special_modules[0] + special_modules[1])]
-        )
-        (_, suffix_out, reacfix_out), _ = self.PaliGemma.llm(
-            [prefix_tokens, suffix_tokens, reacfix_tokens],
-            mask=attn_mask,
-            adarms_cond=[None, adarms_cond, reac_adarms_cond],
-            positions=positions,
-            memory=wrench_memory,
-            cross_attn_mask=cross_attn_mask,
-            cross_positions=cross_positions,
+        (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-        reac_v_t = self.action_out_proj(reacfix_out[:, -self.action_horizon :])
-        if self.original_head:
-            return jnp.mean(jnp.square(v_t - u_t), axis=-1)
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1) + jnp.mean(jnp.square(reac_v_t - reac_u_t), axis=-1)
+
+        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
     @override
     def sample_actions(
@@ -341,266 +223,203 @@ class Pi0(_model.BaseModel):
         rng: at.KeyArrayLike,
         observation: _model.Observation,
         *,
-        num_steps: int = 10,
-        noise: jax.Array | None = None,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
-        if not self.reactive_in_use:
-            observation = _model.preprocess_observation(None, observation, train=False)
-            dt = -1.0 / num_steps
-            batch_size = observation.state.shape[0]
-            if noise is None:
-                noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-            prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-            positions = jnp.cumsum(prefix_mask, axis=1) - 1
-            _, kv_cache = self.PaliGemma.llm(
-                [prefix_tokens, None],
-                mask=prefix_attn_mask,
-                positions=positions,
-                memory=None,
-                cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
-                cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
-            )
-
-            def step(carry):
-                x_t, time = carry
-                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                    observation, x_t, jnp.broadcast_to(time, batch_size)
-                )
-                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-                prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-                full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-                positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-                (_, suffix_out), _ = self.PaliGemma.llm(
-                    [None, suffix_tokens],
-                    mask=full_attn_mask,
-                    positions=positions,
-                    kv_cache=kv_cache,
-                    adarms_cond=[None, adarms_cond],
-                    memory=None,
-                    cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
-                    cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
-                )
-                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-                return x_t + dt * v_t, time + dt
-
-            def cond(carry):
-                return carry[1] >= -dt / 2
-
-            x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-            return x_0
-
         observation = _model.preprocess_observation(None, observation, train=False)
+        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
+        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
-        rng, reac_rng = jax.random.split(rng, 2)
-        base_noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-        reac_noise = jax.random.normal(reac_rng, (batch_size, self.action_horizon, self.action_dim))
-        return self.reactive_get_k_actions(
-            observation,
-            noise=base_noise,
-            reac_noise=reac_noise,
-            prefix_tokens=None,
-            prefix_mask=None,
-            prefix_ar_mask=None,
-            dt=dt,
-            kv_cache=None,
-        )
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-    def reactive_replan(self, observation: _model.Observation, num_steps: int = 10):
-        if not self.reactive_in_use:
-            raise ValueError("reactive_replan requires reactive_in_use=True")
-        observation = _model.preprocess_observation(None, observation, train=False)
-        dt = -1.0 / num_steps
-        cross_attn_mask, cross_positions = self._cross_context(observation)
+        # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None, None],
-            mask=prefix_attn_mask,
-            positions=positions,
-            memory=None,
-            cross_attn_mask=cross_attn_mask,
-            cross_positions=cross_positions,
-        )
-        return self.action_horizon, prefix_tokens, prefix_mask, prefix_ar_mask, dt, kv_cache, self.action_dim
-
-    def reactive_get_k_actions(
-        self,
-        observation: _model.Observation,
-        noise,
-        reac_noise,
-        prefix_tokens,
-        prefix_mask,
-        prefix_ar_mask,
-        dt,
-        kv_cache,
-    ):
-        if not self.reactive_in_use:
-            raise ValueError("reactive_get_k_actions requires reactive_in_use=True")
-        observation = _model.preprocess_observation(None, observation, train=False)
-        batch_size = observation.state.shape[0]
-        wrench_memory = self._get_wrench_memory(observation)
-        cross_attn_mask, cross_positions = self._cross_context(observation)
-
-        if prefix_tokens is None:
-            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-            prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-            positions = jnp.cumsum(prefix_mask, axis=1) - 1
-            _, kv_cache = self.PaliGemma.llm(
-                [prefix_tokens, None, None],
-                mask=prefix_attn_mask,
-                positions=positions,
-                memory=None,
-                cross_attn_mask=cross_attn_mask,
-                cross_positions=cross_positions,
-            )
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
         def step(carry):
-            x_t, reac_x_t, time = carry
+            x_t, time = carry
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
-            reacfix_tokens, reacfix_mask, reacfix_ar_mask, reac_adarms_cond = self.embed_suffix(
-                observation, reac_x_t, jnp.broadcast_to(time, batch_size)
-            )
-
-            input_mask = jnp.concatenate([prefix_mask, suffix_mask, reacfix_mask], axis=1)
-            ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask, reacfix_ar_mask], axis=0)
-            special_modules = [1, self.action_horizon] if ((not self.pi05) and self.use_state) else [0, self.action_horizon]
-            full_attn_mask = make_reactive_attn_mask(input_mask, ar_mask, special_modules)[
-                :, -suffix_tokens.shape[1] - reacfix_tokens.shape[1] :, :
-            ]
-            positions = jnp.concatenate(
-                [
-                    jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(reacfix_mask, axis=-1) - 1,
-                    jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(reacfix_mask, axis=-1) - 1,
-                ],
-                axis=1,
-            )
-
-            (_, suffix_out, reacfix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens, reacfix_tokens],
-                mask=full_attn_mask,
-                adarms_cond=[None, adarms_cond, reac_adarms_cond],
-                positions=positions,
-                kv_cache=kv_cache,
-                memory=wrench_memory,
-                cross_attn_mask=cross_attn_mask,
-                cross_positions=cross_positions,
-            )
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-            reac_v_t = self.action_out_proj(reacfix_out[:, -self.action_horizon :])
-            return x_t + dt * v_t, reac_x_t + dt * reac_v_t, time + dt
-
-        def cond(carry):
-            return carry[2] >= -dt / 2
-
-        x_0, reac_x_0, _ = jax.lax.while_loop(cond, step, (noise, reac_noise, 1.0))
-        return x_0 if self.original_head else reac_x_0
-
-# Could not use RTC now !!!
-
-    def sample_actions_rtc(
-        self,
-        rng: at.KeyArrayLike,
-        observation: _model.Observation,
-        prefix_actions: jax.Array,
-        inference_delay: int,
-        prefix_attention_horizon: int,
-        max_guidance_weight: float,
-        *,
-        num_steps: int = 10,
-        prefix_attention_schedule: PrefixAttentionSchedule = "exp",
-    ) -> _model.Actions:
-        # Keep API compatibility; reactive-specific RTC can be extended later if needed.
-        if self.reactive_in_use:
-            return self.sample_actions(rng, observation, num_steps=num_steps)
-
-        observation = _model.preprocess_observation(None, observation, train=False)
-        dt = -1.0 / num_steps
-        batch_size = observation.state.shape[0]
-        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-        prefix_actions = prefix_actions[None, ...]
-        prefix_actions = jnp.concatenate(
-            [prefix_actions, jnp.zeros((batch_size, self.action_horizon, self.action_dim - prefix_actions.shape[-1]))],
-            axis=2,
-        )
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None],
-            mask=prefix_attn_mask,
-            positions=positions,
-            memory=None,
-            cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
-            cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
-        )
-
-        def get_prefix_weights(start: int, end: int, total: int, schedule: PrefixAttentionSchedule) -> jax.Array:
-            start = jnp.minimum(start, end)
-            if schedule == "ones":
-                w = jnp.ones(total)
-            elif schedule == "zeros":
-                w = (jnp.arange(total) < start).astype(jnp.float32)
-            elif schedule == "linear" or schedule == "exp":
-                w = jnp.clip((start - 1 - jnp.arange(total)) / (end - start + 1) + 1, 0, 1)
-                if schedule == "exp":
-                    w = w * jnp.expm1(w) / (jnp.e - 1)
-            else:
-                raise ValueError(f"Invalid schedule: {schedule}")
-            return jnp.where(jnp.arange(total) >= end, 0, w)
-
-        def pinv_corrected_velocity(v_t_fn: Callable[[jax.Array, float], jax.Array], x_t, t, p_actions):
-            @jax.vmap
-            def _single(x_ti: jax.Array, yi: jax.Array) -> jax.Array:
-                def denoiser(x):
-                    v = v_t_fn(x, t)
-                    return x - v * t, v
-
-                x_0, vjp_fun, v_t = jax.vjp(denoiser, x_ti, has_aux=True)
-                weights = get_prefix_weights(
-                    inference_delay, prefix_attention_horizon + inference_delay, p_actions.shape[1], prefix_attention_schedule
-                )
-                error = (yi - x_0) * weights[:, None]
-                _ = vjp_fun(error)[0]
-                inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
-                c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
-                guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
-                return v_t - guidance_weight * error
-
-            return _single(x_t, p_actions)
-
-        def v_t_step(x_t: jax.Array, time: jax.Array):
-            x_t = x_t[None, ...]
-            time = time[None, ...]
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
+            # other
             suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            pref_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([pref_attn_mask, suffix_attn_mask], axis=-1)
+            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
+            # prefix tokens
+            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
+            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
+            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+            assert full_attn_mask.shape == (
+                batch_size,
+                suffix_tokens.shape[1],
+                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+            )
+            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-            (_, suffix_out), _ = self.PaliGemma.llm(
+
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
-                memory=None,
-                cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
-                cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
             )
+            assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-            return v_t[0, ...]
 
-        def rtc_step(carry):
-            x_t, time = carry
-            guided_vt = pinv_corrected_velocity(v_t_step, x_t, time, prefix_actions)
-            return x_t + dt * guided_vt, time + dt
+            return x_t + dt * v_t, time + dt
 
         def cond(carry):
-            return carry[1] >= -dt / 2
+            x_t, time = carry
+            # robust to floating-point error
+            return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, rtc_step, (noise, 1.0))
+        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0
+
+    def sample_actions_rtc(
+            self,
+            rng: at.KeyArrayLike,
+            observation: _model.Observation,
+            prefix_actions: jax.Array,
+            inference_delay: int,
+            prefix_attention_horizon: int,
+            max_guidance_weight: float,
+            *,
+            num_steps: int | at.Int[at.Array, ""] = 10,
+            prefix_attention_schedule: PrefixAttentionSchedule = "exp",
+        ) -> _model.Actions:
+            observation = _model.preprocess_observation(None, observation, train=False)
+            # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
+            # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
+            dt = -1.0 / num_steps
+            batch_size = observation.state.shape[0]
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+
+            # Add a batch dim to prefix_actions # e.g. (30, 14) -> (1, 30, 32)
+            prefix_actions = prefix_actions[None, ...]
+            prefix_actions = jnp.concatenate([prefix_actions, jnp.zeros((batch_size, self.action_horizon, self.action_dim-prefix_actions.shape[-1]))], axis=2)
+
+            # first fill KV cache with a forward pass of the prefix
+            prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+            prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+            positions = jnp.cumsum(prefix_mask, axis=1) - 1
+            _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+
+            def get_prefix_weights(start: int, end: int, total: int, schedule: PrefixAttentionSchedule) -> jax.Array:
+                """With start=2, end=6, total=10, the output will be:
+                1  1  4/5 3/5 2/5 1/5 0  0  0  0
+                    ^              ^
+                    start           end
+                `start` (inclusive) is where the chunk starts being allowed to change. `end` (exclusive) is where the chunk stops
+                paying attention to the prefix. if start == 0, then the entire chunk is allowed to change. if end == total, then the
+                entire prefix is attended to.
+
+                `end` takes precedence over `start` in the sense that, if `end < start`, then `start` is pushed down to `end`. Thus,
+                if `end` is 0, then the entire prefix will always be ignored.
+                """
+                start = jnp.minimum(start, end)
+                if schedule == "ones":
+                    w = jnp.ones(total)
+                elif schedule == "zeros":
+                    w = (jnp.arange(total) < start).astype(jnp.float32)
+                elif schedule == "linear" or schedule == "exp":
+                    w = jnp.clip((start - 1 - jnp.arange(total)) / (end - start + 1) + 1, 0, 1)
+                    if schedule == "exp":
+                        w = w * jnp.expm1(w) / (jnp.e - 1)
+                else:
+                    raise ValueError(f"Invalid schedule: {schedule}")
+                return jnp.where(jnp.arange(total) >= end, 0, w)
+
+            def pinv_corrected_velocity(
+                v_t_fn: Callable[[jax.Array, float], jax.Array], # ([ah ad], float) -> [ah ad]
+                x_t: jax.Array, # [b ah ad]
+                t: float,
+                prefix_actions: jax.Array, # [b ah ad]
+                inference_delay: int,
+                prefix_attention_horizon: int,
+                max_guidance_weight: float,
+                prefix_attention_schedule: PrefixAttentionSchedule,
+            ) -> jax.Array: # [b ah ad]
+                @jax.vmap
+                def _pinv_corrected_velocity(
+                    x_t: jax.Array, # [ah ad]
+                    y: jax.Array, # [ah ad]
+                ) -> jax.Array: # [ah ad]
+                    def denoiser(x_t: jax.Array) -> tuple[jax.Array, jax.Array]: # [ah ad]
+                        v_t = v_t_fn(x_t, t)
+                        return (x_t - v_t * t), v_t
+                    
+                    x_0, vjp_fun, v_t = jax.vjp(denoiser, x_t, has_aux=True)
+                    weights = get_prefix_weights(inference_delay, prefix_attention_horizon + inference_delay, prefix_actions.shape[1], prefix_attention_schedule)
+                    error = (y - x_0) * weights[:, None]
+                    pinv_correction = vjp_fun(error)[0]
+                    # constants from paper
+                    inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
+                    c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
+                    guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
+
+                    claw_mask = jnp.ones_like(error)
+                    claw_mask = claw_mask.at[:, 6].set(0.0)
+                    claw_mask = claw_mask.at[:, 13].set(0.0)
+                    masked_error = error * claw_mask
+                    
+                    # result = v_t - guidance_weight * pinv_correction
+                    result = v_t - guidance_weight * error
+                    return result
+
+                return _pinv_corrected_velocity(x_t, prefix_actions)
+
+            def v_t_step(
+                    x_t: jax.Array, # [ah ad]
+                    time: jax.Array, # []
+                    ):
+                # TODO: find better way to support jax.vmap
+                x_t = x_t[None, ...]
+                time = time[None, ...]
+
+                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                    observation, x_t, time
+                )
+                # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
+                # other
+                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+                # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
+                # prefix tokens
+                prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+                # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
+                # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
+                full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+                assert full_attn_mask.shape == (
+                    batch_size,
+                    suffix_tokens.shape[1],
+                    prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                )
+                # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
+                positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+                (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                    [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache,adarms_cond=[None, adarms_cond],
+                )
+                assert prefix_out is None
+                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+                return v_t[0, ...] # TODO: remove this since it's not super vectorized
+
+            def rtc_step(carry):
+                x_t, time = carry
+                guided_vt = pinv_corrected_velocity(v_t_step, x_t, time, prefix_actions, inference_delay, prefix_attention_horizon, max_guidance_weight, prefix_attention_schedule)
+                return x_t + dt * guided_vt, time + dt
+
+            def cond(carry):
+                x_t, time = carry
+                # robust to floating-point error
+                return time >= -dt / 2
+
+            x_0, _ = jax.lax.while_loop(cond, rtc_step, (noise, 1.0))
+            return x_0
