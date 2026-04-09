@@ -91,6 +91,16 @@ class Policy(BasePolicy):
         # significantly and show counter-intuitive trends (e.g., z monotonicity flipping).
         self._prev_state_abs: Optional[np.ndarray] = None
 
+    def reset(self) -> None:
+        """Reset RTC internal state for a new episode.
+
+        Clears cached previous actions and the absolute state they were conditioned
+        on, so the next inference starts from a clean slate without stale prefix
+        information from the previous episode.
+        """
+        self._prev_actions = None
+        self._prev_state_abs = None
+
     def _shift_prefix_actions(self, action_chunk: np.ndarray, time_base: int) -> np.ndarray:
         """
         Shift prefix actions similar to rlbench_eval_client._shift_prefix_actions.
@@ -226,7 +236,6 @@ class Policy(BasePolicy):
             prefix_actions = rtc_inputs["actions"]
             prefix_actions = self._shift_prefix_actions(prefix_actions, time_base)
 
-        if use_rtc:
             if self._sample_actions_rtc is None:
                 raise ValueError("Model does not support sample_actions_rtc")
 
