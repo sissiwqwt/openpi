@@ -22,6 +22,8 @@ import openpi.policies.bimanual_flexiv_policy as bimanual_flexiv_policy
 import openpi.policies.async_biflexiv_policy as async_biflexiv_policy
 import openpi.policies.single_iphone_flexiv_policy as single_iphone_flexiv_policy
 import openpi.policies.bimanual_iphone_flexiv_policy as bimanual_iphone_flexiv_policy
+import openpi.policies.flexiv_policy as flexiv_policy
+import openpi.policies.flexiv_xyz_policy as flexiv_xyz_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
@@ -89,7 +91,7 @@ class DataConfig:
     # Names of keys that will be used by the data loader to generate the action sequence. The length of the
     # sequence is defined by the `action_horizon` field in the model config. This should be adjusted if your
     # LeRobot dataset is using different keys to represent the action.
-    action_sequence_keys: Sequence[str] = ("actions",)
+    action_sequence_keys: Sequence[str] = ("actions", )
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
@@ -423,6 +425,7 @@ class LeRobotBimanualiPhoneFlexivDataConfig(DataConfigFactory):
 class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
 
     extra_delta_transform: bool = True
+    use_wrench: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
@@ -434,6 +437,7 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
                         "observation/left_wrist_image": "left_wrist_img",
                         "actions": "actions",
                         "prompt": "task",
+                        "wrench": "left_wrench",
                     }
                 )
             ]
@@ -450,9 +454,113 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
             )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
+            action_sequence_keys=("actions", "left_wrench",) if self.use_wrench else ("actions",),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotReactiveFlexivDataConfig(DataConfigFactory):
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/state": "state",
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "actions": "actions",
+                        "wrench": "wrench",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
+            outputs=[flexiv_policy.FlexivOutputs()],
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            action_sequence_keys=("actions", "left_wrench"),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+        )
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotFlexivDataConfig(DataConfigFactory):
+    """Config for loading Flexiv data from a LeRobot dataset."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "wrench": "wrench",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[flexiv_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
+            outputs=[flexiv_policy.FlexivOutputs()],
+        )
+
+        delta_action_mask = _transforms.make_bool_mask(6)
+        data_transforms = data_transforms.push(
+            inputs=[_transforms.DeltaActions(delta_action_mask)],
+            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+        )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+    
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotReactiveFlexivXYZDataConfig(DataConfigFactory):
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/state": "state",
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "actions": "actions",
+                        "wrench": "wrench",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[flexiv_xyz_policy.FlexivInputs(action_dim=model_config.action_dim, model_type=model_config.model_type)],
+            outputs=[flexiv_xyz_policy.FlexivOutputs()],
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            action_sequence_keys=("actions", "left_wrench"),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -705,6 +813,9 @@ class TrainConfig:
     # Optional path to a PyTorch checkpoint to load weights from.
     pytorch_weight_path: str | None = None
 
+    # If true, initialize reactive action expert weights from action expert weights.
+    copy_reactive_from_action_expert: bool = False
+
     # Precision for PyTorch training.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
 
@@ -752,6 +863,9 @@ class TrainConfig:
 
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
+
+    # If true, will use wrench in online dataset
+    online_use_wrench: bool = False
 
     # If the value is greater than 1, FSDP will be enabled and shard across number of specified devices; overall
     # device memory will be reduced but training could potentially be slower.
@@ -820,6 +934,8 @@ class OnlineDaggerTrainConfig:
     task_description: str = ""
     # Features configuration (if None, will be inferred from offline dataset)
     features: dict | None = None
+    # If true, will use wrench in online dataset
+    online_use_wrench: bool = False
     # zarr configs
     use_absolute_action: bool = True
     action_type: str = "left_arm_6DOF_gripper_width"
@@ -848,14 +964,41 @@ class OnlineDaggerTrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
-        name="pi05_iPhoneSingle_towelv10_200", # change config name here
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False), # change chunk size here
+        name="pi05_iPhoneSingle_towelv10_200_reactive", # change config name here
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
+        reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
+        ), # change chunk size here
         data=LeRobotSingleiPhoneFlexivDataConfig(
             repo_id="flexiv/towelv10_200", # change dataset name here
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
         ),
         batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        copy_reactive_from_action_expert=True,
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=30_000,
+        fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_iPhoneSingle_towelv10_200", # change config name here
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
+        reactive_in_use=False, use_state=False, original_head=False, cross_attention_latency=3,
+        ), # change chunk size here
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/towelv10_200", # change dataset name here
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,

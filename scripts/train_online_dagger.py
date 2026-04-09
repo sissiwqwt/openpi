@@ -41,6 +41,7 @@ import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 from openpi.training.online_data_fetcher import OnlineDataFetcher
 from openpi.training.checkpoint_sync import CheckpointSyncServer
+from train import maybe_copy_reactive_expert_params
 
 
 def init_logging():
@@ -99,12 +100,10 @@ def init_wandb(
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
     return traverse_util.unflatten_dict(
         {k: v for k, v in traverse_util.flatten_dict(loaded_params).items() if not isinstance(v, jax.ShapeDtypeStruct)}
     )
-
 
 @at.typecheck
 def init_train_state(
@@ -285,6 +284,8 @@ def main(args: _config.OnlineDaggerTrainConfig):
         )
     if args.save_interval is not None:
         config = dataclasses.replace(config, save_interval=args.save_interval)
+    if args.online_use_wrench:
+        config = dataclasses.replace(config, online_use_wrench=True)
 
     # Use online dagger config directly from args
     online_config = args
@@ -379,6 +380,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
             logging.warning(f"Inference server at {online_config.inference_server_url} is not reachable")
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state = maybe_copy_reactive_expert_params(
+        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+    )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 

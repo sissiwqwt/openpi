@@ -167,6 +167,7 @@ class OnlineDataFetcher:
                 "left_wrist_img": {"dtype": "image", "shape": (224, 224, 3), "names": ["height", "width", "channel"]},
                 "state": {"dtype": "float32", "shape": (7,), "names": ["state"]},
                 "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
+                "left_wrench": {"dtype": "float32", "shape": (6,), "names": ["force_torque"]},
             }
         else:  # bimanual
             return {

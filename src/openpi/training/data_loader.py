@@ -568,6 +568,7 @@ class HybridDataset(Dataset):
         online_repo_id: str,
         action_horizon: int,
         action_sequence_keys: Sequence[str] = ("actions",),
+        online_action_sequence_keys: Sequence[str] = ("actions",),
         prompt_from_task: bool = False,
         # Adaptive sampling parameters
         window_size: int = 200,
@@ -604,7 +605,7 @@ class HybridDataset(Dataset):
         self._fps = fps
 
         # Build delta_timestamps for online dataset (same as offline)
-        self._delta_timestamps = {key: [t / fps for t in range(action_horizon)] for key in action_sequence_keys}
+        self._delta_timestamps = {key: [t / fps for t in range(action_horizon)] for key in online_action_sequence_keys}
 
         # Delete existing online dataset if it exists (online dataset should be built fresh during training)
         online_path = HF_LEROBOT_HOME / online_repo_id
@@ -640,6 +641,7 @@ class HybridDataset(Dataset):
             "left_wrist_img": {"dtype": "image", "shape": (224, 224, 3), "names": ["height", "width", "channel"]},
             "state": {"dtype": "float32", "shape": (7,), "names": ["state"]},
             "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
+            "left_wrench": {"dtype": "float32", "shape": (6,), "names": ["force_torque"]},
         }
 
     def append_episodes(self, episodes_data: list[dict[str, np.ndarray]], task: str = "") -> None:
@@ -852,16 +854,22 @@ class HybridDataLoader:
             # Collect batch data and track sources
             batch_data = []
             batch_is_online = []
+            wrench_mask = []
             for is_online, idx in batch_indices:
                 item = self._dataset.get_item_by_source(is_online, idx)
                 item = self._transform(item)
+                if item.get("wrench") is None:
+                    item["wrench"] = np.zeros((item["actions"].shape[0], 6), dtype=np.float32)
+                    wrench_mask.append(False)
+                else:
+                    wrench_mask.append(True)
                 batch_data.append(item)
                 batch_is_online.append(is_online)
 
             # Stack batch
             batch = jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *batch_data)
             batch["_is_online"] = np.array(batch_is_online, dtype=np.bool_)
-
+            batch["wrench_mask"] = np.array(wrench_mask, dtype=np.bool_)
             num_items += 1
             yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
 
@@ -942,6 +950,7 @@ def create_hybrid_data_loader(
         online_repo_id=online_repo_id,
         action_horizon=action_horizon,
         action_sequence_keys=data_config.action_sequence_keys,
+        online_action_sequence_keys=("actions", "left_wrench") if config.online_use_wrench else ("actions",),
         prompt_from_task=data_config.prompt_from_task,
         window_size=window_size,
         boost_factor=boost_factor,
