@@ -68,8 +68,6 @@ class Policy(BasePolicy):
                 self._sample_actions_rtc = model.sample_actions_rtc
             else:
                 self._sample_actions_rtc = None
-            self._reactive_replan = None
-            self._reactive_get_k_actions = None
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
@@ -78,10 +76,6 @@ class Policy(BasePolicy):
                 self._sample_actions_rtc = nnx_utils.module_jit(model.sample_actions_rtc)
             else:
                 self._sample_actions_rtc = None
-            self._reactive_replan = nnx_utils.module_jit(model.reactive_replan) if hasattr(model, "reactive_replan") else None
-            self._reactive_get_k_actions = (
-                nnx_utils.module_jit(model.reactive_get_k_actions) if hasattr(model, "reactive_get_k_actions") else None
-            )
 
         # Store previous actions for prefix_actions functionality
         self._prev_actions: Optional[np.ndarray] = None
@@ -317,81 +311,6 @@ class Policy(BasePolicy):
             except Exception:
                 self._prev_state_abs = None
 
-        return outputs
-
-    def reactive_replan(self, obs: dict, *, num_steps: int = 10) -> dict:
-        if self._is_pytorch_model or self._reactive_replan is None:
-            raise ValueError("Reactive replan is only supported for JAX policy models.")
-
-        inputs = jax.tree.map(lambda x: x, obs)
-        inputs = self._input_transform(inputs)
-        inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
-        observation = _model.Observation.from_dict(inputs)
-        action_horizon, prefix_tokens, prefix_mask, prefix_ar_mask, dt, kv_cache, action_dim = self._reactive_replan(
-            observation, num_steps=num_steps
-        )
-        self._rng, noise_rng = jax.random.split(self._rng)
-        noise = jax.random.normal(noise_rng, (1, int(action_horizon), int(action_dim)))
-        self._rng, reac_noise_rng = jax.random.split(self._rng)
-        reac_noise = jax.random.normal(reac_noise_rng, (1, int(action_horizon), int(action_dim)))
-        return {
-            "action_horizon": int(action_horizon),
-            "action_dim": int(action_dim),
-            "prefix_tokens": prefix_tokens,
-            "prefix_mask": prefix_mask,
-            "prefix_ar_mask": prefix_ar_mask,
-            "dt": dt,
-            "kv_cache": kv_cache,
-            "noise": noise,
-            "reac_noise": reac_noise,
-            "sequence_id": int(obs.get("sequence_id", 0)),
-        }
-
-    def reactive_get_k_actions(
-        self,
-        *,
-        obs: dict,
-        k: int,
-        wrench: np.ndarray | None = None,
-        noise,
-        reac_noise,
-        prefix_tokens,
-        prefix_mask,
-        prefix_ar_mask,
-        dt,
-        kv_cache,
-        current_step: int,
-        sequence_id: int = 0,
-    ) -> dict:
-        if self._is_pytorch_model or self._reactive_get_k_actions is None:
-            raise ValueError("Reactive get_k_actions is only supported for JAX policy models.")
-        if k <= 0:
-            raise ValueError("k must be positive.")
-        action_horizon = int(noise.shape[1])
-        next_step = min(current_step + k, action_horizon)
-        step_size = next_step - current_step
-        if current_step >= action_horizon:
-            return {"actions": None, "sequence_id": sequence_id, "current_step": current_step}
-
-        obs = dict(obs)
-        if wrench is not None:
-            obs["wrench"] = wrench
-        inputs = jax.tree.map(lambda x: x, obs)
-        inputs = self._input_transform(inputs)
-        inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
-        observation = _model.Observation.from_dict(inputs)
-        actions = self._reactive_get_k_actions(
-            observation=observation,
-            noise=noise,
-            reac_noise=reac_noise,
-            prefix_tokens=prefix_tokens,
-            prefix_mask=prefix_mask,
-            prefix_ar_mask=prefix_ar_mask,
-            dt=dt,
-            kv_cache=kv_cache,
-        )
-        outputs = {"actions": np.asarray(actions[0, ...]), "sequence_id": sequence_id, "current_step": next_step}
-        outputs["actions"] = outputs["actions"][next_step - step_size : next_step, :]
         return outputs
 
     def _plot_three_trajectory_comparison(
