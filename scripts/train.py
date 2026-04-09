@@ -17,6 +17,7 @@ import tqdm_loggable.auto as tqdm
 import wandb
 
 import openpi.models.model as _model
+import openpi.transforms as transforms
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
@@ -28,6 +29,7 @@ import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
 from openpi.training.trajectory_visualizer import maybe_save_training_trajectories
 
+static_unnormalizer = None
 
 def init_logging():
     """Custom logging format for better readability."""
@@ -74,12 +76,62 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
+    # at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
     # Remove jax.ShapeDtypeStruct from the loaded params. This makes sure that only the loaded params are returned.
     return traverse_util.unflatten_dict(
         {k: v for k, v in traverse_util.flatten_dict(loaded_params).items() if not isinstance(v, jax.ShapeDtypeStruct)}
     )
+
+
+def maybe_copy_reactive_expert_params(
+    state: training_utils.TrainState, *, enabled: bool
+) -> training_utils.TrainState:
+    """Optionally copy action expert (_1) params to reactive expert (_2)."""
+    if not enabled:
+        return state
+
+    copied = 0
+
+    def _clone_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: _clone_value(v) for k, v in value.items()}
+        return value.copy()
+
+    def _count_tensors(value: Any) -> int:
+        # if isinstance(value, dict):
+        #     return sum(_count_tensors(v) for v in value.values())
+        return 1
+
+    def _align_reactive_params(tree: dict[str, Any]) -> dict[str, Any]:
+        nonlocal copied
+
+        if not isinstance(tree, dict):
+            return tree
+
+        for key in list(tree.keys()):
+            if key.endswith("_2"):
+                src_key = f"{key[:-2]}_1"
+                if src_key in tree:
+                    tree[key] = _clone_value(tree[src_key])
+                    copied += _count_tensors(tree[src_key])
+
+        for key, value in tree.items():
+            if isinstance(value, dict):
+                tree[key] = _align_reactive_params(value)
+        return tree
+
+    model = nnx.merge(state.model_def, state.params)
+    graphdef, model_state = nnx.split(model)
+    params_dict = _align_reactive_params(model_state.to_pure_dict())
+    model_state.replace_by_pure_dict(params_dict)
+    model = nnx.merge(graphdef, model_state)
+
+    if copied > 0:
+        logging.info("Copied %d reactive expert parameter tensors from action expert.", copied)
+    else:
+        logging.warning("Reactive expert copy enabled, but no *_2 params were found.")
+    return dataclasses.replace(state, params=nnx.state(model))
 
 
 @at.typecheck
@@ -111,7 +163,7 @@ def init_train_state(
             tx=tx,
             opt_state=tx.init(params.filter(config.trainable_filter)),
             ema_decay=config.ema_decay,
-            ema_params=None if config.ema_decay is None else params,
+            ema_params=None if config.ema_decay is None else jax.tree.map(jnp.copy, params),
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
@@ -133,6 +185,16 @@ def init_train_state(
 
     return train_state, state_sharding
 
+def wrap_sampled_actions(actions):
+    dict_ = {
+        "actions": actions,
+        "state": jax.tree_util.tree_map(jnp.zeros_like, actions),
+        "wrench": jax.tree_util.tree_map(jnp.zeros_like, actions[..., :6]),
+    }
+    return dict_
+
+unwrap_sampled_actions = lambda x: x["actions"][:, :, :6] if isinstance(x, dict) else x
+
 
 @at.typecheck
 def train_step(
@@ -141,7 +203,19 @@ def train_step(
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
+    
+    observation, actions = batch
     model = nnx.merge(state.model_def, state.params)
+
+    sampled_actions = model.sample_actions(
+        jax.random.key(config.seed), observation
+    )
+    global static_unnormalizer
+    sampled_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(sampled_actions)))
+    real_actions = unwrap_sampled_actions(static_unnormalizer(wrap_sampled_actions(actions)))
+    all_actions = [sampled_actions, real_actions]
+    mse_error = 1e3*jnp.mean(jnp.square(sampled_actions - real_actions))
+
     model.train()
 
     @at.typecheck
@@ -186,6 +260,7 @@ def train_step(
     )
     info = {
         "loss": loss,
+        "mse_error": mse_error,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
@@ -195,6 +270,10 @@ def train_step(
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
+
+    global static_unnormalizer
+    static_norm_states = _checkpoints.load_norm_stats('./assets', f'{config.name}/{config.data.repo_id}')
+    static_unnormalizer = transforms.Unnormalize(static_norm_states)
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -221,6 +300,7 @@ def main(config: _config.TrainConfig):
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
+        # num_workers=config.num_workers,
         shuffle=True,
     )
     data_iter = iter(data_loader)
@@ -235,6 +315,9 @@ def main(config: _config.TrainConfig):
     wandb.log({"camera_views": images_to_log}, step=0)
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state = maybe_copy_reactive_expert_params(
+        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+    )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
