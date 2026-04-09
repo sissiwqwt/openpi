@@ -963,40 +963,8 @@ class OnlineDaggerTrainConfig:
 
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
-        TrainConfig(
-        name="pi0_reactive_wrench",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_horizon=10,
-            reactive_in_use=False,
-            use_state=True,
-            original_head=False,
-            discrete_state_input=False,
-            # paligemma_variant="dummy",
-            # action_expert_variant="dummy",
-            # reactive_action_expert_variant="dummy",
-            # cross_attention_config="dummy",
-            cross_attention_latency=3,
-        ),
-        data=LeRobotReactiveFlexivDataConfig(
-            repo_id="flexiv/towelv10_200",
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=300_000,
-            decay_lr=5e-6,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        copy_reactive_from_action_expert=True,
-        weight_loader=weight_loaders.CheckpointWeightLoader("/mnt/data/wendi/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"),
-        num_train_steps=30_000,
-    ),
     TrainConfig(
-        name="pi05_iPhoneSingle_towelv10_reactive_debug", # change config name here
+        name="pi05_iPhoneSingle_towelv10_200_reactive", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
         reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
         ), # change chunk size here
@@ -1005,7 +973,7 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
         ),
-        batch_size=4,
+        batch_size=64,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,
@@ -1019,12 +987,11 @@ _CONFIGS = [
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
         fsdp_devices=2,
-        log_interval=1,
     ),
     TrainConfig(
         name="pi05_iPhoneSingle_towelv10_200", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
-        reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
+        reactive_in_use=False, use_state=False, original_head=False, cross_attention_latency=3,
         ), # change chunk size here
         data=LeRobotSingleiPhoneFlexivDataConfig(
             repo_id="flexiv/towelv10_200", # change dataset name here
