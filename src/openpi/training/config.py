@@ -964,12 +964,12 @@ class OnlineDaggerTrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
-        name="pi05_iPhoneSingle_towelv10_200_reactive", # change config name here
+        name="pi05_iPhoneSingle_towelv11_100_reactive", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
         reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
         ), # change chunk size here
         data=LeRobotSingleiPhoneFlexivDataConfig(
-            repo_id="flexiv/towelv10_200", # change dataset name here
+            repo_id="flexiv/towelv11_100", # change dataset name here
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
         ),
