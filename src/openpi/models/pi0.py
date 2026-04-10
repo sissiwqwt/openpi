@@ -543,8 +543,6 @@ class Pi0(_model.BaseModel):
         x_0, reac_x_0, _ = jax.lax.while_loop(cond, step, (noise, reac_noise, 1.0))
         return x_0 if self.original_head else reac_x_0
 
-# Could not use RTC now !!!
-
     def sample_actions_rtc(
         self,
         rng: at.KeyArrayLike,
@@ -557,14 +555,9 @@ class Pi0(_model.BaseModel):
         num_steps: int = 10,
         prefix_attention_schedule: PrefixAttentionSchedule = "exp",
     ) -> _model.Actions:
-        # Keep API compatibility; reactive-specific RTC can be extended later if needed.
-        if self.reactive_in_use:
-            return self.sample_actions(rng, observation, num_steps=num_steps)
-
         observation = _model.preprocess_observation(None, observation, train=False)
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
-        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
         prefix_actions = prefix_actions[None, ...]
         prefix_actions = jnp.concatenate(
             [prefix_actions, jnp.zeros((batch_size, self.action_horizon, self.action_dim - prefix_actions.shape[-1]))],
@@ -572,15 +565,7 @@ class Pi0(_model.BaseModel):
         )
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None],
-            mask=prefix_attn_mask,
-            positions=positions,
-            memory=None,
-            cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
-            cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
-        )
+        prefix_positions = jnp.cumsum(prefix_mask, axis=1) - 1
 
         def get_prefix_weights(start: int, end: int, total: int, schedule: PrefixAttentionSchedule) -> jax.Array:
             start = jnp.minimum(start, end)
@@ -596,54 +581,165 @@ class Pi0(_model.BaseModel):
                 raise ValueError(f"Invalid schedule: {schedule}")
             return jnp.where(jnp.arange(total) >= end, 0, w)
 
-        def pinv_corrected_velocity(v_t_fn: Callable[[jax.Array, float], jax.Array], x_t, t, p_actions):
-            @jax.vmap
-            def _single(x_ti: jax.Array, yi: jax.Array) -> jax.Array:
-                def denoiser(x):
-                    v = v_t_fn(x, t)
-                    return x - v * t, v
-
-                x_0, vjp_fun, v_t = jax.vjp(denoiser, x_ti, has_aux=True)
-                weights = get_prefix_weights(
-                    inference_delay, prefix_attention_horizon + inference_delay, p_actions.shape[1], prefix_attention_schedule
-                )
-                error = (yi - x_0) * weights[:, None]
-                _ = vjp_fun(error)[0]
-                inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
-                c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
-                guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
-                return v_t - guidance_weight * error
-
-            return _single(x_t, p_actions)
-
-        def v_t_step(x_t: jax.Array, time: jax.Array):
-            x_t = x_t[None, ...]
-            time = time[None, ...]
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            pref_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([pref_attn_mask, suffix_attn_mask], axis=-1)
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-            (_, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens],
-                mask=full_attn_mask,
-                positions=positions,
-                kv_cache=kv_cache,
-                adarms_cond=[None, adarms_cond],
+        if not self.reactive_in_use:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+            _, kv_cache = self.PaliGemma.llm(
+                [prefix_tokens, None],
+                mask=prefix_attn_mask,
+                positions=prefix_positions,
                 memory=None,
                 cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
                 cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
             )
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-            return v_t[0, ...]
 
-        def rtc_step(carry):
-            x_t, time = carry
-            guided_vt = pinv_corrected_velocity(v_t_step, x_t, time, prefix_actions)
-            return x_t + dt * guided_vt, time + dt
+            def pinv_corrected_velocity(v_t_fn: Callable[[jax.Array, float], jax.Array], x_t, t, p_actions):
+                @jax.vmap
+                def _single(x_ti: jax.Array, yi: jax.Array) -> jax.Array:
+                    def denoiser(x):
+                        v = v_t_fn(x, t)
+                        return x - v * t, v
 
-        def cond(carry):
-            return carry[1] >= -dt / 2
+                    x_0, vjp_fun, v_t = jax.vjp(denoiser, x_ti, has_aux=True)
+                    weights = get_prefix_weights(
+                        inference_delay, prefix_attention_horizon + inference_delay, p_actions.shape[1], prefix_attention_schedule
+                    )
+                    error = (yi - x_0) * weights[:, None]
+                    _ = vjp_fun(error)[0]
+                    inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
+                    c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
+                    guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
+                    return v_t - guidance_weight * error
 
-        x_0, _ = jax.lax.while_loop(cond, rtc_step, (noise, 1.0))
-        return x_0
+                return _single(x_t, p_actions)
+
+            def v_t_step(x_t: jax.Array, time: jax.Array):
+                x_t = x_t[None, ...]
+                time = time[None, ...]
+                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+                pref_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+                full_attn_mask = jnp.concatenate([pref_attn_mask, suffix_attn_mask], axis=-1)
+                positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+                (_, suffix_out), _ = self.PaliGemma.llm(
+                    [None, suffix_tokens],
+                    mask=full_attn_mask,
+                    positions=positions,
+                    kv_cache=kv_cache,
+                    adarms_cond=[None, adarms_cond],
+                    memory=None,
+                    cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
+                    cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
+                )
+                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+                return v_t[0, ...]
+
+            def rtc_step(carry):
+                x_t, time = carry
+                guided_vt = pinv_corrected_velocity(v_t_step, x_t, time, prefix_actions)
+                return x_t + dt * guided_vt, time + dt
+
+            def cond(carry):
+                return carry[1] >= -dt / 2
+
+            x_0, _ = jax.lax.while_loop(cond, rtc_step, (noise, 1.0))
+            return x_0
+
+        # RTC with reactive mode: both base and reactive streams are denoised jointly.
+        # RTC guidance is applied exclusively to the output head (controlled by original_head),
+        # while the other stream is denoised without guidance in the same forward pass.
+        rng, reac_rng = jax.random.split(rng, 2)
+        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        reac_noise = jax.random.normal(reac_rng, (batch_size, self.action_horizon, self.action_dim))
+
+        wrench_memory = self._get_wrench_memory(observation)
+        cross_attn_mask, cross_positions = self._cross_context(observation)
+        special_modules = [1, self.action_horizon] if ((not self.pi05) and self.use_state) else [0, self.action_horizon]
+
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None, None],
+            mask=prefix_attn_mask,
+            positions=prefix_positions,
+            memory=None,
+            cross_attn_mask=cross_attn_mask,
+            cross_positions=cross_positions,
+        )
+
+        def v_t_step_both(x_t_single: jax.Array, reac_x_t_single: jax.Array, time_scalar: jax.Array):
+            """Single LLM forward pass returning velocities for both base and reactive streams."""
+            x_t_b = x_t_single[None, ...]
+            reac_x_t_b = reac_x_t_single[None, ...]
+            time_b = jnp.broadcast_to(time_scalar, (1,))
+
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t_b, time_b)
+            reacfix_tokens, reacfix_mask, reacfix_ar_mask, reac_adarms_cond = self.embed_suffix(observation, reac_x_t_b, time_b)
+
+            input_mask = jnp.concatenate([prefix_mask, suffix_mask, reacfix_mask], axis=1)
+            ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask, reacfix_ar_mask], axis=0)
+            full_attn_mask = make_reactive_attn_mask(input_mask, ar_mask, special_modules)[
+                :, -suffix_tokens.shape[1] - reacfix_tokens.shape[1] :, :
+            ]
+            # Both experts share the same position encoding (matching reactive_get_k_actions)
+            pos_both = jnp.concatenate(
+                [
+                    jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(reacfix_mask, axis=-1) - 1,
+                    jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(reacfix_mask, axis=-1) - 1,
+                ],
+                axis=1,
+            )
+            (_, suffix_out, reacfix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens, reacfix_tokens],
+                mask=full_attn_mask,
+                adarms_cond=[None, adarms_cond, reac_adarms_cond],
+                positions=pos_both,
+                kv_cache=kv_cache,
+                memory=wrench_memory,
+                cross_attn_mask=cross_attn_mask,
+                cross_positions=cross_positions,
+            )
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])[0]
+            reac_v_t = self.action_out_proj(reacfix_out[:, -self.action_horizon :])[0]
+            return v_t, reac_v_t
+
+        def pinv_corrected_velocity_reactive(x_t, reac_x_t, t, p_actions):
+            @jax.vmap
+            def _single(x_ti: jax.Array, reac_x_ti: jax.Array, yi: jax.Array):
+                weights = get_prefix_weights(
+                    inference_delay, prefix_attention_horizon + inference_delay, p_actions.shape[1], prefix_attention_schedule
+                )
+                inv_r2 = (t**2 + (1 - t) ** 2) / (t**2)
+                c = jnp.nan_to_num(t / (1 - t), posinf=max_guidance_weight)
+                guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
+
+                if self.original_head:
+                    # Guide the base stream; reactive stream runs unguided in the same pass
+                    def denoiser(x):
+                        v, reac_v = v_t_step_both(x, reac_x_ti, t)
+                        return x - v * t, (v, reac_v)
+
+                    x_0, vjp_fun, (v_t, reac_v_t) = jax.vjp(denoiser, x_ti, has_aux=True)
+                    error = (yi - x_0) * weights[:, None]
+                    _ = vjp_fun(error)[0]
+                    return v_t - guidance_weight * error, reac_v_t
+                else:
+                    # Guide the reactive stream; base stream runs unguided in the same pass
+                    def denoiser(reac_x):
+                        v, reac_v = v_t_step_both(x_ti, reac_x, t)
+                        return reac_x - reac_v * t, (v, reac_v)
+
+                    reac_x_0, vjp_fun, (v_t, reac_v_t) = jax.vjp(denoiser, reac_x_ti, has_aux=True)
+                    error = (yi - reac_x_0) * weights[:, None]
+                    _ = vjp_fun(error)[0]
+                    return v_t, reac_v_t - guidance_weight * error
+
+            return _single(x_t, reac_x_t, p_actions)
+
+        def rtc_step_reactive(carry):
+            x_t, reac_x_t, time = carry
+            guided_v_t, guided_reac_v_t = pinv_corrected_velocity_reactive(x_t, reac_x_t, time, prefix_actions)
+            return x_t + dt * guided_v_t, reac_x_t + dt * guided_reac_v_t, time + dt
+
+        def cond_reactive(carry):
+            return carry[2] >= -dt / 2
+
+        x_0, reac_x_0, _ = jax.lax.while_loop(cond_reactive, rtc_step_reactive, (noise, reac_noise, 1.0))
+        return x_0 if self.original_head else reac_x_0
