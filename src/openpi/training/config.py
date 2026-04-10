@@ -6,7 +6,7 @@ import dataclasses
 import difflib
 import logging
 import pathlib
-from typing import Any, Literal, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias, Set
 
 import etils.epath as epath
 import flax.nnx as nnx
@@ -19,10 +19,12 @@ import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.bimanual_flexiv_policy as bimanual_flexiv_policy
+import openpi.policies.robointer_policy as robointer_policy
 import openpi.policies.async_biflexiv_policy as async_biflexiv_policy
-import openpi.policies.umi2_policy as umi2_policy
+import openpi.policies.async_aloha_policy as async_aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.my_policy as my_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -91,6 +93,18 @@ class DataConfig:
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
 
+    # If true, will use the next observation in the sequence as the observation for the next step.
+    use_next_obs: bool = False
+    # Names of keys that will be used by the data loader to generate the observation sequence. The length of the
+    # sequence is defined by the `action_horizon` field in the model config. This should be adjusted if your
+    # LeRobot dataset is using different keys to represent the observation.
+    # obs_sequence_keys: Sequence[str] | None = None
+
+    disable_proprio_for_value: bool = False
+
+    td_learning: bool = False
+    balanced_online_offline: bool = False
+
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
@@ -113,31 +127,55 @@ class ModelTransformFactory(GroupFactory):
 
     # If provided, will determine the default prompt that be used by the model.
     default_prompt: str | None = None
+    use_next_obs: bool = False
+    disable_proprio_for_value: bool = False
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
         match model_config.model_type:
-            case _model.ModelType.PI0:
+            case _model.ModelType.PI0 | _model.ModelType.PI0_PREFIX_VALUE | _model.ModelType.PI0_SUFFIX_VALUE | _model.ModelType.PI0_VALUE_EXPERT | _model.ModelType.PI0_Q_FUNCTION:
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        _transforms.ResizeImages(224, 224, self.use_next_obs),
                         _transforms.TokenizePrompt(
-                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len), 
+                            use_next_obs=self.use_next_obs
                         ),
-                        _transforms.PadStatesAndActions(model_config.action_dim),
+                        _transforms.PadStatesAndActions(model_config.action_dim, self.use_next_obs),
                     ],
                 )
-            case _model.ModelType.PI05:
-                assert isinstance(model_config, pi0_config.Pi0Config)
+            case _model.ModelType.PI05 | _model.ModelType.PI05_PREFIX_VALUE | _model.ModelType.PI05_SUFFIX_VALUE | _model.ModelType.PI05_VALUE_EXPERT | _model.ModelType.PI05_Q_FUNCTION:
+                assert isinstance(model_config, pi0_config.Pi0Config) or isinstance(model_config, pi0_config.Pi0ValueExpertConfig) or isinstance(model_config, pi0_config.Pi0QFunctionConfig)
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        _transforms.ResizeImages(224, 224, self.use_next_obs),
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
+                            use_next_obs=self.use_next_obs,
+                            disable_proprio_for_value=self.disable_proprio_for_value
                         ),
-                        _transforms.PadStatesAndActions(model_config.action_dim),
+                        _transforms.PadStatesAndActions(model_config.action_dim, self.use_next_obs),
+                    ],
+                )
+            case _model.ModelType.PI06:
+                assert isinstance(model_config, pi0_config.Pi0ValueExpertConfig)
+                return _transforms.Group(
+                    inputs=[
+                        _transforms.InjectDefaultPrompt(self.default_prompt),
+                        _transforms.ResizeImages(224, 224, self.use_next_obs),
+                        _transforms.TokenizePrompt(
+                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                            discrete_state_input=model_config.discrete_state_input,
+                            use_next_obs=self.use_next_obs,
+                            disable_proprio_for_value=self.disable_proprio_for_value
+                        ),
+                        _transforms.InjectAdvantage(
+                            _tokenizer.PaligemmaTokenizer(), # Use default max_token_len because the prompt should be shorter
+                            advantage_conditioning=model_config.advantage_conditioning
+                        ),
+                        _transforms.PadStatesAndActions(model_config.action_dim, self.use_next_obs),
                     ],
                 )
             case _model.ModelType.PI0_FAST:
@@ -230,9 +268,11 @@ class SimpleDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotAsyncBiFlexivDataConfig(DataConfigFactory):
+class LeRobotAsyncBiTransformedFlexivDataConfig(DataConfigFactory):
 
     extra_delta_transform: bool = True
+    disable_proprio_for_value: bool = True
+    use_next_obs: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
@@ -253,7 +293,48 @@ class LeRobotAsyncBiFlexivDataConfig(DataConfigFactory):
             inputs=[async_biflexiv_policy.AsyncBiFlexivInputs(model_type=model_config.model_type)],
             outputs=[async_biflexiv_policy.AsyncBiFlexivOutputs()],
         )
-        model_transforms = ModelTransformFactory()(model_config)
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=True)(model_config)
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.UmiTransformedStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
+                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
+            )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotAsyncBiFlexivDataConfig(DataConfigFactory):
+
+    extra_delta_transform: bool = True
+    disable_proprio_for_value: bool = False
+    use_next_obs: bool = False
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/left_wrist_image": "left_wrist_image",
+                        "observation/right_wrist_image": "right_wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[async_biflexiv_policy.AsyncBiFlexivInputs(model_type=model_config.model_type)],
+            outputs=[async_biflexiv_policy.AsyncBiFlexivOutputs()],
+        )
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=self.disable_proprio_for_value)(model_config)
         if self.extra_delta_transform:
             delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
             data_transforms = data_transforms.push(
@@ -265,86 +346,8 @@ class LeRobotAsyncBiFlexivDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotUMI2SingleDataConfig(DataConfigFactory):
-
-    extra_delta_transform: bool = True
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        # "observation/left_wrist_image": "left_wrist_image",
-                        "observation/right_wrist_image": "observation.images.wrist_image_1",
-                        "observation/state": "observation.state",
-                        "actions": "action",
-                        "prompt": "task",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[umi2_policy.UMI2SingleInputs(model_type=model_config.model_type)],
-            outputs=[umi2_policy.UMI2SingleOutputs()],
-        )
-        model_transforms = ModelTransformFactory()(model_config)
-        if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
-            data_transforms = data_transforms.push(
-                inputs=[_transforms.Umi2SingleZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
-                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
-            )
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=["action"]
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotUMI2SingleDataConfig(DataConfigFactory):
-
-    extra_delta_transform: bool = True
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        # "observation/left_wrist_image": "left_wrist_image",
-                        "observation/right_wrist_image": "observation.images.wrist_image_1",
-                        "observation/state": "observation.state",
-                        "actions": "action",
-                        "prompt": "task",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[umi2_policy.UMI2SingleInputs(model_type=model_config.model_type)],
-            outputs=[umi2_policy.UMI2SingleOutputs()],
-        )
-        model_transforms = ModelTransformFactory()(model_config)
-        if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
-            data_transforms = data_transforms.push(
-                inputs=[_transforms.Umi2SingleZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
-                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
-            )
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=["action"]
+            disable_proprio_for_value=self.disable_proprio_for_value,
+            use_next_obs=self.use_next_obs,
         )
 
 
@@ -356,11 +359,16 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
     comments below.
     """
 
-    extra_delta_transform: bool = False
+    extra_delta_transform: bool = True
     extra_value_transform: bool = False
-    umi_state_action_transform: bool = False
+    # umi_state_action_transform: bool = False
     bimanual_robot: bool = False
     n_bins: int = 256
+    disable_proprio_for_value: bool = False
+    use_next_obs: bool = False
+    # If true, will use balanced sampling from online (data_source=1) and offline (data_source=0) data.
+    # Each batch will contain 50% online and 50% offline samples.
+    balanced_online_offline: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -381,8 +389,15 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
                             "observation/right_wrist_image": "right_wrist_image",
                             "observation/state": "state",
                             "actions": "actions",
-                            "prompt": "prompt",
+                            "prompt": "task",
                             "value": "value",
+                            "success": "success",
+                            "reward": "reward",
+                            "observation/next_left_wrist_image": "next_left_wrist_image",
+                            "observation/next_right_wrist_image": "next_right_wrist_image",
+                            "observation/next_state": "next_state",
+                            "next_actions": "next_actions",
+                            "data_source": "data_source",
                         }
                     )
                 ]
@@ -400,6 +415,9 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
             data_transforms = _transforms.Group(
                 inputs=[
                     _transforms.EnsureValueDim(),
+                    _transforms.EnsureSuccessDim(),
+                    _transforms.EnsureControlFlagDim(),
+                    _transforms.EnsureDataSourceDim(),
                     async_biflexiv_policy.AsyncBiFlexivInputs(model_type=model_config.model_type)
                 ],
                 outputs=[async_biflexiv_policy.AsyncBiFlexivOutputs()],
@@ -419,12 +437,6 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
 
         # LIBERO already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
         # extra delta transform.
-        if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(6, -1)
-            data_transforms = data_transforms.push(
-                inputs=[_transforms.UnwrappedDeltaActions(delta_action_mask)],
-                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-            )
 
         if self.extra_value_transform:
             data_transforms = data_transforms.push(
@@ -432,15 +444,17 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
                 outputs=[_transforms.SerializeValues(n_bins=self.n_bins)],
             )
 
-        if self.umi_state_action_transform:
+        if self.extra_delta_transform:
             delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
             data_transforms = data_transforms.push(
-                inputs=[_transforms.UmiZeroStateAndRealRelativeActions(delta_action_mask)],
+                inputs=[_transforms.UmiZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
+                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
             )
 
         # Model transforms include things like tokenizing the prompt and action targets
         # You do not need to change anything here for your own dataset.
-        model_transforms = ModelTransformFactory()(model_config)
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=self.disable_proprio_for_value)(model_config)
 
         # We return all data transforms for training and inference. No need to change anything here.
         return dataclasses.replace(
@@ -448,122 +462,334 @@ class LeRobotMyDataValueConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            balanced_online_offline=self.balanced_online_offline,
+            disable_proprio_for_value=self.disable_proprio_for_value,
+            use_next_obs=self.use_next_obs,
         )
 
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotBimanualFlexivV3DataConfig(DataConfigFactory):
+class LeRobotMyDataValueRolloutConfig(DataConfigFactory):
+    """
+    This config is used to configure transforms that are applied at various parts of the data pipeline.
+    For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
+    comments below.
+    """
 
     extra_delta_transform: bool = True
+    extra_value_transform: bool = False
+    bimanual_robot: bool = False
+    n_bins: int = 256
+    use_next_obs: bool = False
+    disable_proprio_for_value: bool = False
+    # obs_sequence_keys: Sequence[str] | None = None
+    # If true, will use balanced sampling from online (data_source=1) and offline (data_source=0) data.
+    # Each batch will contain 50% online and 50% offline samples.
+    balanced_online_offline: bool = False
+    action_sequence_keys: Sequence[str] = ("actions", "next_actions")
 
     @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "observation/left_wrist_image": "left_wrist_image",
-                        "observation/right_wrist_image": "right_wrist_image",
-                        "observation/state": "state",
-                        "actions": "actions",
-                        "prompt": "task",
-                    }
-                )
-            ]
-        )
-        data_transforms = _transforms.Group(
-            inputs=[bimanual_flexiv_policy.BimanualFlexivInputs(model_type=model_config.model_type)],
-            outputs=[bimanual_flexiv_policy.BimanualFlexivOutputs()],
-        )
-        model_transforms = ModelTransformFactory()(model_config)
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+
+        # assert (self.use_next_obs and self.obs_sequence_keys is not None) or (not self.use_next_obs and self.obs_sequence_keys is None), \
+        #     "use_next_obs and obs_sequence_keys must be either both set or both unset"
+        # The repack transform is *only* applied to the data coming from the dataset,
+        # and *not* during inference. We can use it to make inputs from the dataset look
+        # as close as possible to those coming from the inference environment (e.g. match the keys).
+        # Below, we match the keys in the dataset (which we defined in the data conversion script) to
+        # the keys we use in our inference pipeline (defined in the inference script for libero).
+        # For your own dataset, first figure out what keys your environment passes to the policy server
+        # and then modify the mappings below so your dataset's keys get matched to those target keys.
+        # The repack transform simply remaps key names here.
+        if self.bimanual_robot:
+            repack_transform = _transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                            {
+                                "observation/left_wrist_image": "left_wrist_image",
+                                "observation/right_wrist_image": "right_wrist_image",
+                                "observation/state": "state",
+                                "actions": "actions",
+                                "prompt": "task",
+                                "value": "value",
+                                "success": "success",
+                                "reward": "reward",
+                                "observation/next_left_wrist_image": "next_left_wrist_image",
+                                "observation/next_right_wrist_image": "next_right_wrist_image",
+                                "observation/next_state": "next_state",
+                                "next_actions": "next_actions",
+                                # "control_flag": "control_flag",
+                                "data_source": "data_source",
+                                # "advantage": "advantage",
+                            }
+                        )
+                ]
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # The data transforms are applied to the data coming from the dataset *and* during inference.
+        # Below, we define the transforms for data going into the model (``inputs``) and the transforms
+        # for data coming out of the model (``outputs``) (the latter is only used during inference).
+        # We defined these transforms in `libero_policy.py`. You can check the detailed comments there for
+        # how to modify the transforms to match your dataset. Once you created your own transforms, you can
+        # replace the transforms below with your own.
+        if self.bimanual_robot:
+            data_transforms = _transforms.Group(
+                inputs=[
+                    _transforms.EnsureValueDim(),
+                    _transforms.EnsureSuccessDim(),
+                    _transforms.EnsureControlFlagDim(),
+                    # _transforms.EnsureRewardDim(), because the reward has the shape of action_horizon now
+                    _transforms.EnsureDataSourceDim(),
+                    async_biflexiv_policy.AsyncSequenceBiFlexivInputs(model_type=model_config.model_type)
+                ],
+                outputs=[async_biflexiv_policy.AsyncSequenceBiFlexivOutputs()],
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # One additional data transform: pi0 models are trained on delta actions (relative to the first
+        # state in each action chunk). IF your data has ``absolute`` actions (e.g. target joint angles)
+        # you can uncomment the following line to convert the actions to delta actions. The only exception
+        # is for the gripper actions which are always absolute.
+        # In the example below, we would apply the delta conversion to the first 9 actions (EEF pose) and
+        # leave the 10th action (gripper) unchanged, i.e. absolute.
+        # In Libero, the raw actions in the dataset are already delta actions, so we *do not* need to
+        # apply a separate delta conversion (that's why it's commented out). Choose whether to apply this
+        # transform based on whether your dataset uses ``absolute`` or ``delta`` actions out of the box.
+
+        # LIBERO already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
+        # extra delta transform.
+        if self.extra_value_transform:
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DiscretizeValues(n_bins=self.n_bins)],
+                outputs=[_transforms.SerializeValues(n_bins=self.n_bins)],
+            )
+
         if self.extra_delta_transform:
             delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
             data_transforms = data_transforms.push(
                 inputs=[_transforms.UmiZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
                 outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
             )
+
+        # Model transforms include things like tokenizing the prompt and action targets
+        # You do not need to change anything here for your own dataset.
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=self.disable_proprio_for_value)(model_config)
+
+        # Use sequential observations to reweight training samples with value estimation
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            # obs_sequence_keys=self.obs_sequence_keys,
+            use_next_obs=self.use_next_obs,
+            balanced_online_offline=self.balanced_online_offline,
+            action_sequence_keys=self.action_sequence_keys,
+            disable_proprio_for_value=self.disable_proprio_for_value,
         )
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotBimanualFlexivV2DataConfig(DataConfigFactory):
+class LeRobotMyDataAlohaValueConfig(DataConfigFactory):
+    """
+    This config is used to configure transforms that are applied at various parts of the data pipeline.
+    For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
+    comments below.
+    """
 
     extra_delta_transform: bool = True
+    extra_value_transform: bool = False
+    bimanual_robot: bool = False
+    n_bins: int = 256
+    use_next_obs: bool = False
+    disable_proprio_for_value: bool = False
+    # obs_sequence_keys: Sequence[str] | None = None
+    # If true, will use balanced sampling from online (data_source=1) and offline (data_source=0) data.
+    # Each batch will contain 50% online and 50% offline samples.
+    balanced_online_offline: bool = False
+    action_sequence_keys: Sequence[str] = ("actions", "next_actions")
 
     @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+
+        # assert (self.use_next_obs and self.obs_sequence_keys is not None) or (not self.use_next_obs and self.obs_sequence_keys is None), \
+        #     "use_next_obs and obs_sequence_keys must be either both set or both unset"
+        # The repack transform is *only* applied to the data coming from the dataset,
+        # and *not* during inference. We can use it to make inputs from the dataset look
+        # as close as possible to those coming from the inference environment (e.g. match the keys).
+        # Below, we match the keys in the dataset (which we defined in the data conversion script) to
+        # the keys we use in our inference pipeline (defined in the inference script for libero).
+        # For your own dataset, first figure out what keys your environment passes to the policy server
+        # and then modify the mappings below so your dataset's keys get matched to those target keys.
+        # The repack transform simply remaps key names here.
+        if self.bimanual_robot:
+            repack_transform = _transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                            {
+                                "observation/base_image": "base_image",
+                                "observation/left_wrist_image": "left_wrist_image",
+                                "observation/right_wrist_image": "right_wrist_image",
+                                "observation/state": "state",
+                                "actions": "actions",
+                                "prompt": "task",
+                                "value": "value",
+                                "success": "success",
+                                "reward": "reward",
+                                "observation/next_base_image": "next_base_image",
+                                "observation/next_left_wrist_image": "next_left_wrist_image",
+                                "observation/next_right_wrist_image": "next_right_wrist_image",
+                                "observation/next_state": "next_state",
+                                "next_actions": "next_actions",
+                                # "control_flag": "control_flag",
+                                "data_source": "data_source",
+                                # "advantage": "advantage",
+                            }
+                        )
+                ]
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # The data transforms are applied to the data coming from the dataset *and* during inference.
+        # Below, we define the transforms for data going into the model (``inputs``) and the transforms
+        # for data coming out of the model (``outputs``) (the latter is only used during inference).
+        # We defined these transforms in `libero_policy.py`. You can check the detailed comments there for
+        # how to modify the transforms to match your dataset. Once you created your own transforms, you can
+        # replace the transforms below with your own.
+        if self.bimanual_robot:
+            data_transforms = _transforms.Group(
+                inputs=[
+                    _transforms.EnsureValueDim(),
+                    _transforms.EnsureSuccessDim(),
+                    _transforms.EnsureControlFlagDim(),
+                    # _transforms.EnsureRewardDim(), because the reward has the shape of action_horizon now
+                    _transforms.EnsureDataSourceDim(),
+                    async_aloha_policy.AsyncSequenceAlohaInputs(model_type=model_config.model_type)
+                ],
+                outputs=[async_aloha_policy.AsyncSequenceAlohaOutputs()],
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # One additional data transform: pi0 models are trained on delta actions (relative to the first
+        # state in each action chunk). IF your data has ``absolute`` actions (e.g. target joint angles)
+        # you can uncomment the following line to convert the actions to delta actions. The only exception
+        # is for the gripper actions which are always absolute.
+        # In the example below, we would apply the delta conversion to the first 9 actions (EEF pose) and
+        # leave the 10th action (gripper) unchanged, i.e. absolute.
+        # In Libero, the raw actions in the dataset are already delta actions, so we *do not* need to
+        # apply a separate delta conversion (that's why it's commented out). Choose whether to apply this
+        # transform based on whether your dataset uses ``absolute`` or ``delta`` actions out of the box.
+
+        # LIBERO already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
+        # extra delta transform.
+        if self.extra_value_transform:
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DiscretizeValues(n_bins=self.n_bins)],
+                outputs=[_transforms.SerializeValues(n_bins=self.n_bins)],
+            )
+
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        # Model transforms include things like tokenizing the prompt and action targets
+        # You do not need to change anything here for your own dataset.
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=self.disable_proprio_for_value)(model_config)
+
+        # Use sequential observations to reweight training samples with value estimation
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            # obs_sequence_keys=self.obs_sequence_keys,
+            use_next_obs=self.use_next_obs,
+            disable_proprio_for_value=self.disable_proprio_for_value,
+            balanced_online_offline=self.balanced_online_offline,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotMyDataRoboInterValueConfig(DataConfigFactory):
+    """
+    This config is for RoboInter dataset with value learning support.
+    It handles the single wrist camera by randomly mapping it to left or right wrist.
+    
+    Key differences from Aloha:
+    - Uses random_wrist_mapping to handle single wrist camera
+    - Maps annotation.substask to subtask field
+    - state is 7D (single arm), will be handled specially
+    """
+
+    extra_value_transform: bool = False
+    bimanual_robot: bool = True  # Enable bimanual mode but with single-arm data handling
+    n_bins: int = 256
+    use_next_obs: bool = False
+    disable_proprio_for_value: bool = False
+    action_sequence_keys: Sequence[str] = ("action", )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # The repack transform maps RoboInter fields to training format
+        # RoboInter fields: action, state, observation.images.primary, observation.images.wrist, task
+        # New fields after augmentation: reward, value, success
+        # Annotation: annotation.substask -> subtask
         repack_transform = _transforms.Group(
             inputs=[
                 _transforms.RepackTransform(
                     {
-                        "observation/left_wrist_image": "left_wrist_image",
-                        "observation/right_wrist_image": "right_wrist_image",
+                        "observation/images/primary": "observation.images.primary",
+                        "observation/images/wrist": "observation.images.wrist",
                         "observation/state": "state",
-                        "actions": "actions",
-                        "prompt": "task",
+                        "actions": "action",
+                        "prompt": "prompt",
+                        "value": "value",
+                        "success": "success",
+                        "reward": "reward",
+                        "annotation/subtask": "annotation.substask",
+                        # "data_source": "data_source",
                     }
                 )
             ]
         )
+
+        # Data transforms for RoboInter
         data_transforms = _transforms.Group(
-            inputs=[bimanual_flexiv_policy.BimanualFlexivInputs(model_type=model_config.model_type)],
-            outputs=[bimanual_flexiv_policy.BimanualFlexivOutputs()],
-        )
-        model_transforms = ModelTransformFactory()(model_config)
-        if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
-            data_transforms = data_transforms.push(
-                inputs=[_transforms.UmiZeroStateAndRelativeActions(delta_action_mask)], # Use UmiDeltaStateAndActions to convert state and actions to delta state and actions space
-                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
-            )
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-        )
-
-@dataclasses.dataclass(frozen=True)
-class LeRobotBimanualFlexivDataConfig(DataConfigFactory):
-
-    extra_delta_transform: bool = True
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        repack_transform = _transforms.Group(
             inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "observation/left_wrist_image": "left_wrist_image",
-                        "observation/right_wrist_image": "right_wrist_image",
-                        "observation/state": "state",
-                        # "observation/prev_state": "prev_state",
-                        "actions": "actions",
-                        "prompt": "task",
-                    }
-                )
-            ]
+                _transforms.EnsureValueDim(),
+                _transforms.EnsureSuccessDim(),
+                _transforms.EnsureDataSourceDim(),
+                robointer_policy.RoboInterInputs(model_type=model_config.model_type)
+            ],
+            outputs=[robointer_policy.RoboInterOutputs()],
         )
-        data_transforms = _transforms.Group(
-            inputs=[bimanual_flexiv_policy.BimanualFlexivInputs(model_type=model_config.model_type)],
-            outputs=[bimanual_flexiv_policy.BimanualFlexivOutputs()],
-        )
-        model_transforms = ModelTransformFactory()(model_config)
-        if self.extra_delta_transform:
-            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+
+        if self.extra_value_transform:
             data_transforms = data_transforms.push(
-                inputs=[_transforms.UmiDeltaStateAndActions(delta_action_mask)], # Use UmiDeltaStateAndActions to convert state and actions to delta state and actions space
-                outputs=[_transforms.UmiAbsoluteActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
+                inputs=[_transforms.DiscretizeValues(n_bins=self.n_bins)],
+                outputs=[_transforms.SerializeValues(n_bins=self.n_bins)],
             )
+
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs, \
+            disable_proprio_for_value=self.disable_proprio_for_value)(model_config)
+
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            use_next_obs=self.use_next_obs,
+            disable_proprio_for_value=self.disable_proprio_for_value,
+            action_sequence_keys=self.action_sequence_keys,
         )
 
 
@@ -696,6 +922,185 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             model_transforms=model_transforms,
         )
 
+@dataclasses.dataclass(frozen=True)
+class LeRobotMyDataConfig(DataConfigFactory):
+    """
+    This config is used to configure transforms that are applied at various parts of the data pipeline.
+    For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
+    comments below.
+    """
+
+    extra_delta_transform: bool = True
+    # umi_state_action_transform: bool = False
+    bimanual_robot: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # The repack transform is *only* applied to the data coming from the dataset,
+        # and *not* during inference. We can use it to make inputs from the dataset look
+        # as close as possible to those coming from the inference environment (e.g. match the keys).
+        # Below, we match the keys in the dataset (which we defined in the data conversion script) to
+        # the keys we use in our inference pipeline (defined in the inference script for libero).
+        # For your own dataset, first figure out what keys your environment passes to the policy server
+        # and then modify the mappings below so your dataset's keys get matched to those target keys.
+        # The repack transform simply remaps key names here.
+        if self.bimanual_robot:
+            repack_transform = _transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "observation/left_wrist_image": "left_wrist_image",
+                            "observation/right_wrist_image": "right_wrist_image",
+                            "observation/state": "state",
+                            "actions": "actions",
+                            "prompt": "task",
+                        }
+                    )
+                ]
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # The data transforms are applied to the data coming from the dataset *and* during inference.
+        # Below, we define the transforms for data going into the model (``inputs``) and the transforms
+        # for data coming out of the model (``outputs``) (the latter is only used during inference).
+        # We defined these transforms in `libero_policy.py`. You can check the detailed comments there for
+        # how to modify the transforms to match your dataset. Once you created your own transforms, you can
+        # replace the transforms below with your own.
+        if self.bimanual_robot:
+            data_transforms = _transforms.Group(
+                inputs=[async_biflexiv_policy.AsyncBiFlexivInputs(model_type=model_config.model_type)],
+                outputs=[async_biflexiv_policy.AsyncBiFlexivOutputs()],
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # One additional data transform: pi0 models are trained on delta actions (relative to the first
+        # state in each action chunk). IF your data has ``absolute`` actions (e.g. target joint angles)
+        # you can uncomment the following line to convert the actions to delta actions. The only exception
+        # is for the gripper actions which are always absolute.
+        # In the example below, we would apply the delta conversion to the first 9 actions (EEF pose) and
+        # leave the 10th action (gripper) unchanged, i.e. absolute.
+        # In Libero, the raw actions in the dataset are already delta actions, so we *do not* need to
+        # apply a separate delta conversion (that's why it's commented out). Choose whether to apply this
+        # transform based on whether your dataset uses ``absolute`` or ``delta`` actions out of the box.
+
+        # LIBERO already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
+        # extra delta transform.
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.UmiZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
+                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
+            )
+
+        # Model transforms include things like tokenizing the prompt and action targets
+        # You do not need to change anything here for your own dataset.
+        model_transforms = ModelTransformFactory()(model_config)
+
+        # We return all data transforms for training and inference. No need to change anything here.
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotMyDataRolloutConfig(DataConfigFactory):
+    """
+    This config is used to configure transforms that are applied at various parts of the data pipeline.
+    For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
+    comments below.
+    """
+
+    extra_delta_transform: bool = True
+    extra_value_transform: bool = False
+    n_bins: int = 256
+    use_next_obs: bool = False
+    # obs_sequence_keys: Sequence[str] | None = None
+    bimanual_robot: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+
+        # assert (self.use_next_obs and self.obs_sequence_keys is not None) or (not self.use_next_obs and self.obs_sequence_keys is None), \
+        #     "use_next_obs and obs_sequence_keys must be either both set or both unset"
+        # The repack transform is *only* applied to the data coming from the dataset,
+        # and *not* during inference. We can use it to make inputs from the dataset look
+        # as close as possible to those coming from the inference environment (e.g. match the keys).
+        # Below, we match the keys in the dataset (which we defined in the data conversion script) to
+        # the keys we use in our inference pipeline (defined in the inference script for libero).
+        # For your own dataset, first figure out what keys your environment passes to the policy server
+        # and then modify the mappings below so your dataset's keys get matched to those target keys.
+        # The repack transform simply remaps key names here.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "image",
+                        "observation/wrist_image": "wrist_image",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+
+        # The data transforms are applied to the data coming from the dataset *and* during inference.
+        # Below, we define the transforms for data going into the model (``inputs``) and the transforms
+        # for data coming out of the model (``outputs``) (the latter is only used during inference).
+        # We defined these transforms in `libero_policy.py`. You can check the detailed comments there for
+        # how to modify the transforms to match your dataset. Once you created your own transforms, you can
+        # replace the transforms below with your own.
+        if self.bimanual_robot:
+            data_transforms = _transforms.Group(
+                inputs=[async_biflexiv_policy.AsyncSequenceBiFlexivInputs(model_type=model_config.model_type)],
+                outputs=[async_biflexiv_policy.AsyncSequenceBiFlexivOutputs()],
+            )
+        else:
+            raise NotImplementedError("Only bimanual robot is supported for now")
+
+        # One additional data transform: pi0 models are trained on delta actions (relative to the first
+        # state in each action chunk). IF your data has ``absolute`` actions (e.g. target joint angles)
+        # you can uncomment the following line to convert the actions to delta actions. The only exception
+        # is for the gripper actions which are always absolute.
+        # In the example below, we would apply the delta conversion to the first 9 actions (EEF pose) and
+        # leave the 10th action (gripper) unchanged, i.e. absolute.
+        # In Libero, the raw actions in the dataset are already delta actions, so we *do not* need to
+        # apply a separate delta conversion (that's why it's commented out). Choose whether to apply this
+        # transform based on whether your dataset uses ``absolute`` or ``delta`` actions out of the box.
+
+        # LIBERO already represents actions as deltas, but we have some old Pi0 checkpoints that are trained with this
+        # extra delta transform.
+        if self.extra_value_transform:
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DiscretizeValues(n_bins=self.n_bins)],
+                outputs=[_transforms.SerializeValues(n_bins=self.n_bins)],
+            )
+
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.UmiZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
+                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
+            )
+
+        # Model transforms include things like tokenizing the prompt and action targets
+        # You do not need to change anything here for your own dataset.
+        model_transforms = ModelTransformFactory(use_next_obs=self.use_next_obs)(model_config)
+
+        # Use sequential observations to reweight training samples with value estimation
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            # obs_sequence_keys=self.obs_sequence_keys,
+            use_next_obs=self.use_next_obs,
+        )
 
 @dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
@@ -883,20 +1288,31 @@ class TrainConfig:
     seed: int = 42
     # Global batch size.
     batch_size: int = 32
-    # Number of workers to use for the data loader. Increasing this number will speed up data loading but
-    # will increase memory and CPU usage.
-    num_workers: int = 2
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
-    save_interval: int = 1000
-    # How often (in steps) to plot trajectory.
-    plot_interval: int = 5000
+    save_interval: int = 5000
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
-    keep_period: int | None = 5000
+    keep_period: int | None = 20000
+
+    # Dataloader and prefetch controls.
+    # Number of workers to use for the data loader. Increasing this number will speed up data loading but
+    # will increase memory and CPU usage.
+    num_workers: int = 2
+    # Number of host batches to prefetch on a background thread.
+    prefetch_size: int = 2
+    # If true, move prefetched batches onto device ahead of use.
+    device_prefetch: bool = True
+    # Torch DataLoader tuning knobs.
+    pin_memory: bool = False
+    prefetch_factor: int | None = None
+    persistent_workers: bool = False
+
+    # Training types
+    train_type: Set[str] = dataclasses.field(default_factory=set)
 
     # If true, will overwrite the checkpoint directory if it already exists.
     overwrite: bool = False
@@ -939,10 +1355,10 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
-        name="pi05_0324_box_ck50",
+        name="pi05_0408_split_many_lego_ck50_6w",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0324_box_ck50", # change name here
+            repo_id="flexiv/0408_split_many_lego_ck50_train",  # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),
@@ -958,37 +1374,14 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
+        keep_period=30000,  # 每10000步永久保留checkpoint
     ),
 
     TrainConfig(
-        name="pi05_0323_box_ck50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0323_box_ck50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-    TrainConfig(
-        name="pi05_0323_box_state_ck50",
+        name="pi05_0407_split_lego_state_ck50",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, async_action_horizon=1),
         data=LeRobotAsyncBiTransformedFlexivDataConfig(
-            repo_id="flexiv/0323_box_state_ck50", # change name here
+            repo_id="flexiv/0407_split_lego_state_ck50_train",  # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),
@@ -1004,151 +1397,168 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
+        keep_period=30000,  # 每10000步永久保留checkpoint
     ),
 
     TrainConfig(
-        name="pi05_0323_stack_bowl_ck16",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=16, discrete_state_input=False),
-        data=LeRobotUMI2SingleDataConfig(
-            repo_id="flexiv/stack_bowl_filtered_subset_00", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-    TrainConfig(
-        name="pi05_0319_tossing_lego_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0319_tossing_lego_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0319_box_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0319_box_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-
-    TrainConfig(
-        name="pi05_0317_0316_tossing_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0317+0316_tossing_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0317_new_tossing_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0317_tossing_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-    TrainConfig(
-        name="pi05_0316_tossing_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0316_tossing_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-    TrainConfig(
-        name="pi05_0316_tossing",
+        name="pi05_0407_interp_split_lego_ck50",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
         data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0316_tossing_ck50", # change name here
+            repo_id="flexiv/0407_inter_split_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0407_split_lego_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0407_split_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0403_split_lego_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0403_split_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0326_lego_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0326_lego_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0326_lego_state_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, async_action_horizon=1),
+        data=LeRobotAsyncBiTransformedFlexivDataConfig(
+            repo_id="flexiv/0326_lego_state_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0325_lego_state_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, async_action_horizon=1),
+        data=LeRobotAsyncBiTransformedFlexivDataConfig(
+            repo_id="flexiv/0325_lego_state_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0325_lego_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0325_lego_ck50", # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,    # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0324_box_w_fault_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0324_box_w_fault_ck50", # change name here
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
         ),
@@ -1167,221 +1577,6 @@ _CONFIGS = [
         keep_period=30000,    # 每10000步永久保留checkpoint
     ),
 
-    TrainConfig(
-        name="pi05_0313_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0313_lego_ck50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-
-    TrainConfig(
-        name="pi05_0312_snack",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0312_snack", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0310_tableware_ck50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0310_tableware_ck50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0310_tableware_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0310_tableware_ck100", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0305_lego_ck50_vit_open",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_horizon=50,
-            discrete_state_input=False,
-            async_action_horizon=1,
-        ),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0305_lego_ck50",
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "/mnt/model/jiulong/openpi/checkpoints/pi05_0305_lego_ck50_frozen/"
-            "exp_pi05_0305_lego_ck50_frozen/59999/params"
-        ),
-        pytorch_weight_path=None,
-        num_train_steps=60_000,
-        keep_period=30000,
-        # Freeze LLM params except expert_1 (action expert), but keep ViT (`PaliGemma/img`) trainable.
-        freeze_filter=nnx_utils.PathRegex(r"((?!.*_1).*PaliGemma/llm.*)"),
-    ),
-    TrainConfig(
-        name="pi05_0305_lego_ck50_frozen",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_horizon=50,
-            discrete_state_input=False,
-            async_action_horizon=1,
-        ),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0305_lego_ck50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-        freeze_filter=nnx_utils.PathRegex(r"(.*PaliGemma/img.*)|((?!.*_1).*PaliGemma/llm.*)"),
-    ),
-    TrainConfig(
-        name="pi05_0306_lego_ck50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0306_lego_ck50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0306_lego_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0306_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0305_lego_ck100",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0305_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
     TrainConfig(
         name="pi05_0305_lego_chunk50",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
@@ -1404,1456 +1599,145 @@ _CONFIGS = [
         num_train_steps=60_000,
         keep_period=30000,    # 每10000步永久保留checkpoint
     ),
-    TrainConfig(
-        name="pi05_0303+0305_lego_resample_chunk50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0303+0305_lego_resample_chunk50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0212+0302+0304_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0212+0302+0304_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0303_lego_resample_chunk50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0303_lego_resample_chunk50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0303_lego_chunk50",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0303_lego_chunk50", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0228v3+0303_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0228v3+0303_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0303_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0303_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0302_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0302_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0212+0302_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0212+0302_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0202+0203+0205+0211+0227+0228v1v3",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0202+0203+0205+0211+0227+0228v1v3", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0227+0228_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0227+0228_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0227v1+0228v2_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0227v1+0228v2_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0228v3_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0228v3_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0227+0228v1_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0227+0228v1_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0227_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0227_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0113+0114+0115+0119+0129+0211_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0113+0114+0115+0119+0129+0211_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204+0206+0209+0210+0211+0212_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204+0206+0209+0210+0211+0212_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0202+0203+0205+0211_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0202+0203+0205+0211_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211+0212_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211+0212_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0211_color_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0211_color_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0113+0114+0115+0119+0129+0210r_box_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0113+0114+0115+0119+0129+0210r_box_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204+0206+0209+0210_box_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204+0206+0209+0210_box_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204+0206+0209_box_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204+0206+0209_box_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0202+0203+0205_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0202+0203+0205_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0202+0203+0205_lego_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0202+0203+0205_lego_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204+0206_box_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204+0206_box_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204+0206_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204+0206_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="box_0113+0114+0115+0119+0129+0204+0206_latency0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114+0115+0119+0129+0204+0206_latency0", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=200_000,
-        keep_period=50000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="box_0113+0114+0115+0119+0129+0204+0206",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114+0115+0119+0129+0204+0206", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=200_000,
-        keep_period=50000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0205_lego",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0205_lego", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0204_box",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0204_box", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0202+0203recover",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0202+0203recover", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0202+0203",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0202+0203", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0126+0128+0130_biglego_out",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0126+0128+0130_biglego_out", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0130_biglego_out",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0130_biglego_out", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0130_biglego_out_new",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0130_biglego_out_new", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0130_biglego_out_fix_offset0.01",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0130_biglego_out_fix", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0130_biglego_out_fix_offset0",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0130_biglego_out_fix", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_1209+1216+1217+1226_noapart+0113+0114+0129",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_1209+1216+1217+1226_noapart+0113+0114+0129", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_box_0113+0114+0115+0119+0129",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114+0115+0119+0129", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0128_out",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0128_out", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0126+0127+0128",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0126+0127+0128", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0126+0127_out",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0126+0127_out", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0126+0127",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0126+0127", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0126_in+out",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0126_in+out", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_biglego_0126_in",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_biglego_0126_in", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_1209+1216+1217+1226_noapart+0113+0114_matrix",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_1209+1216+1217+1226_noapart+0113+0114_matrix", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0113+0114_matrix",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0113+0114_matrix", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0113+0114",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0113+0114", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0120_stack_block",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0120_stack_block", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_0120_sort_tube",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/0120_sort_tube", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_box_0113+0114+0115+0119",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114+0115+0119", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0113+0114+0116",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0113+0114+0116", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0113+0114+0116",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0113+0114+0116", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0107+0108+0112+0113+0114+0116",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0107+0108+0112+0113+0114+0116", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=200_000,
-        keep_period=50000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0113+0114_lr",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0113+0114", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=5000,
-            peak_lr=5e-5,
-            decay_steps=60_000,
-            decay_lr=1e-6,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_box_0113+0114+0115",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114+0115", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=90_000,
-        keep_period=30000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_box_0113+0114",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113+0114", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="sort_lego_129+1216+1217+1226_noapart+0113+0114",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0113+0114", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0113",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0113", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0113",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0113", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_box_0113",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/box_0113", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0107+0108+0109+0112",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0107+0108+0109+0112", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0107+0108+0112",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0107+0108+0112", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0107+0108+0112",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0107+0108+0112", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_0105+0106+0107_exchange",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_0105+0106+0107_exchange", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
-        keep_period=10000,    # 每10000步永久保留checkpoint
-    ),
+    
     TrainConfig(
         name="pi05_flexiv_bimanual_umi_value_expert",
-        model=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=100, discrete_state_input=False, \
-            discrete_value=False, n_bins=256),
-        data=LeRobotMyDataValueConfig(
-            repo_id="flexiv/sort_lego_0104_openbox_value",
-            base_config=DataConfig(prompt_from_task=True),
-            extra_delta_transform=False,
-            extra_value_transform=False,
-            umi_state_action_transform=True,
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=False, \
+        async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=True, gamma=1.0),
+        data=LeRobotMyDataValueRolloutConfig(
+            repo_id="flexiv/assemble_box_0204_0206_0209_0210_offline_pi06_reward_fixed_with_recovery",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=True,
+            balanced_online_offline=True,
             bimanual_robot=True,
             n_bins=256,
         ),
-        batch_size=64,
-        num_workers=4,
-        # prefetch_size=4,
-        # device_prefetch=True,
-        # pin_memory=True,
-        # prefetch_factor=2,
-        # persistent_workers=True,
+        batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.Pi05ValueExpertWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # weight_loader=weight_loaders.TDLearningWeightLoader("/mnt/model/yuwenye/tmp/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=20_000,
+        train_type={"value_mc_learning", "td_learning"},
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=False, \
+            async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=True, gamma=1.0).get_freeze_filter(),
+        fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi06_flexiv_bimanual_umi",
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=False, \
+        async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=False, gamma=1.0),
+        data=LeRobotMyDataValueRolloutConfig(
+            repo_id="flexiv/assemble_box_0204_0206_0209_0210_offline_pi06",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=False,
+            # umi_state_action_transform=True,
+            bimanual_robot=True,
+            n_bins=256,
+        ),
+        batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.Pi06WeightLoader("gs://openpi-assets/checkpoints/pi05_base/params", \
+            "/home/yuwenye/.cache/modelscope/hub/models/google/gemma-3-270m"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        train_type={"value_mc_learning"},
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=False, \
+            async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=False, gamma=1.0).get_freeze_filter(),
+        fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_aloha_value_expert",
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=True, \
+            async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=True, gamma=1.0),
+        data=LeRobotMyDataAlohaValueConfig(
+            repo_id="flexiv/separate_hitl_sparse_reward_0313_aloha_assemble_box_offline_0316_rollout_round1",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=True,
+            balanced_online_offline=True,
+            bimanual_robot=True,
+            n_bins=256,
+            disable_proprio_for_value=True
+        ),
+        batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.TDLearningWeightLoader("/home/yuwenye/project/reward_modeling/checkpoints/pi05_aloha_value_expert/0313_aloha_assemble_box_offline/59999/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=40_000,
+        train_type={"value_mc_learning", "td_learning"},
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=100, discrete_state_input=True, \
+            async_action_horizon=1, discrete_value=True, n_bins=256, td_learning=True, gamma=1.0).get_freeze_filter(freeze_value=True),
+        fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_robointer_value_expert",
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=1, discrete_state_input=True, \
+            discrete_value=True, n_bins=256, td_learning=False, gamma=1.0),
+        data=LeRobotMyDataRoboInterValueConfig(
+            # Update this to your actual RoboInter dataset path
+            repo_id="Annotation_with_action_lerobotv21/lerobot_droid_anno",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_value_transform=True,
+            use_next_obs=False,
+            bimanual_robot=True,
+            n_bins=256,
+            disable_proprio_for_value=True
+        ),
+        batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
         save_interval=5000,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
@@ -2865,20 +1749,33 @@ _CONFIGS = [
         ema_decay=0.999,
         weight_loader=weight_loaders.Pi05ValueExpertWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=40_000,
-        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=100, discrete_state_input=False, \
-            discrete_value=False, n_bins=256).get_freeze_filter(),
+        num_train_steps=60_000,
+        train_type={"value_mc_learning"},
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, pi06=False, action_horizon=1, discrete_state_input=True, \
+            discrete_value=True, n_bins=256, td_learning=False, gamma=1.0).get_freeze_filter(),
         fsdp_devices=2,
     ),
     TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0104no60",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0104no60",  # change name here
+        name="pi05_flexiv_bimanual_umi_q_chunking",
+        model=pi0_config.Pi0QFunctionConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256, td_learning=True, gamma=0.99),
+        data=LeRobotMyDataValueRolloutConfig(
+            repo_id="flexiv/assemble_box_0204_0206_0209_0210_offline_pi06_q_chunking_with_recovery",
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=True,
+            bimanual_robot=True,
+            n_bins=256,
         ),
         batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,
@@ -2887,198 +1784,75 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+1230",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+1230",  # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart+0104all+openbox",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+0104all+openbox",  # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1226_noapart",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart",  # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_129+1216+1217+1219+1226_all",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_129+1216+1217+1219+1226_all",  # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=100_000,
-    ),
-    TrainConfig(
-        name="pi05_jaka_rel_joint",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=16,  # pi05 is trained with 32-dim actions
-            action_horizon=50,
-        ),
-        data=LeRobotJakaDataConfig(
-            repo_id="/mnt/model/wlz/real_stack_purple_toy_joint_old",
-            base_config=DataConfig(prompt_from_task=True),
-            extra_delta_transform=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        num_train_steps=30_000,
-        batch_size=32,
-    ),
-    TrainConfig(
-        name="pi05_jaka_abs_joint",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            action_dim=16,  # pi05 is trained with 32-dim actions
-            action_horizon=50,
-        ),
-        data=LeRobotJakaDataConfig(
-            repo_id="/mnt/model/wlz/real_stack_purple_toy_joint_old",
-            base_config=DataConfig(prompt_from_task=True),
-            # extra_delta_transform=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        num_train_steps=30_000,
-        batch_size=32,
-    ),
-    TrainConfig(
-        name="pi05_sort_lego_1128",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_lego_1128", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_tubes_1128",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1128", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.Pi05QFunctionExpertWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=60_000,
+        train_type={"bc", "td_learning"},
+        freeze_filter=pi0_config.Pi0QFunctionConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256, td_learning=True, gamma=0.99).get_freeze_filter(),
+        fsdp_devices=2,
     ),
+    #################### Post-training with both online and offline data ####################
     TrainConfig(
-        name="pi05_sort_tubes_1127",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1127", # change name here
+        name="finetune_pi05_flexiv_bimanual_umi_value_expert",
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256),
+        data=LeRobotMyDataValueRolloutConfig(
+            repo_id="flexiv/0204_sort_lego_full_rollout_round1",
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=True,
+            balanced_online_offline=True,
+            bimanual_robot=True,
+            n_bins=256,
         ),
         batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
+            warmup_steps=2_000,
+            peak_lr=2e-5,
+            decay_steps=100_000,
+            decay_lr=2e-5,
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/home/yuwenye/project/reward_modeling/checkpoints/pi05_flexiv_bimanual_umi_value_expert/dist_pi06_0201_sort_lego_full_rollout_round1/19999/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256).get_freeze_filter(freeze_value=True),
+        fsdp_devices=2,
     ),
     TrainConfig(
-        name="pi05_sort_tubes_1126",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1126", # change name here
+        name="finetune_pi05_flexiv_bimanual_umi_q_chunking",
+        model=pi0_config.Pi0QFunctionConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256, td_learning=True, gamma=0.99),
+        data=LeRobotMyDataValueRolloutConfig(
+            repo_id="flexiv/0127_q_chunk_sort_lego_full_mixed",
             base_config=DataConfig(prompt_from_task=False),
             extra_delta_transform=True,
+            extra_value_transform=True,
+            use_next_obs=True,
+            # obs_sequence_keys=["left_wrist_image", "right_wrist_image", "state"],
+            balanced_online_offline=False,
+            bimanual_robot=True,
+            n_bins=256,
         ),
         batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,
@@ -3087,453 +1861,14 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/home/yuwenye/projects/openpi/checkpoints/pi05_flexiv_bimanual_umi_value_expert_td_learning/dist_q_chunking_0127_sort_lego_success/79999/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=60_000,
+        num_train_steps=40_000,
+        freeze_filter=pi0_config.Pi0QFunctionConfig(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1, \
+            discrete_value=True, n_bins=256, td_learning=True, gamma=0.99).get_freeze_filter(),
+        fsdp_devices=2,
     ),
-    TrainConfig(
-        name="pi05_sort_tubes_1125",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1125", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_tubes_1124",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1124", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_sort_tubes_1122",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/sort_tubes_1121", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick_merged_test_1117",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/merged_060811_1", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick_merged_test",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/merged_test", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick_merge_1113",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_merge_1113_1", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick_merge_1112",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_merge_1112", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1111",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_1111", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1107_debug",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_1106", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1106",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_1106", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1105",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_tubes_1105", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1104",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_two_tubes_1104", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1103",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/pick_1103_debug", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1102",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False, async_action_horizon=1),
-        data=LeRobotAsyncBiFlexivDataConfig(
-            repo_id="flexiv/cubes1102", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi0_place1021",
-        model=pi0_config.Pi0Config(pi05=False, action_horizon=40, discrete_state_input=False),
-        data=LeRobotBimanualFlexivV3DataConfig(
-            repo_id="flexiv/place_1021", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_place1021",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=40, discrete_state_input=False),
-        data=LeRobotBimanualFlexivV3DataConfig(
-            repo_id="flexiv/place_1021", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-        TrainConfig(
-        name="pi05_place1020",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=40, discrete_state_input=False),
-        data=LeRobotBimanualFlexivV2DataConfig(
-            repo_id="flexiv/place_block", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick_1015merged",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=40, discrete_state_input=False),
-        data=LeRobotBimanualFlexivDataConfig(
-            repo_id="flexiv/pick_1015merged", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    # Inference Aloha configs.
-    #
-    TrainConfig(
-        name="pi05_umi_1010all_server",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=40, discrete_state_input=False),
-        data=LeRobotBimanualFlexivDataConfig(
-            repo_id="flexiv/umi_1010all_server", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_pick1010all",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
-        data=LeRobotBimanualFlexivDataConfig(
-            repo_id="flexiv/pick_1010all", # change name here
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=True,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi05_flexiv_pick_from_old_processing",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
-        data=LeRobotBimanualFlexivDataConfig(
-            repo_id="flexiv/pick_dolls_debug",
-            base_config=DataConfig(prompt_from_task=False),
-            extra_delta_transform=False,
-        ),
-        batch_size=64,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-    ),
+    ############################ PI orignal configs ############################
     TrainConfig(
         name="pi0_aloha",
         model=pi0_config.Pi0Config(),
@@ -3649,6 +1984,42 @@ _CONFIGS = [
         num_train_steps=30_000,
     ),
     TrainConfig(
+        # Change the name to reflect your model and dataset.
+        name="pi0_flexiv",
+        # Here you define the model config -- In this example we use pi0 as the model
+        # architecture and perform *full* finetuning. in the examples below we show how to modify
+        # this to perform *low-memory* (LORA) finetuning and use pi0-FAST as an alternative architecture.
+        model=pi0_config.Pi0Config(action_horizon=10),
+        # Here you define the dataset you are training on. In this example we use the Libero
+        # dataset. For your own dataset, you can change the repo_id to point to your dataset.
+        # Also modify the DataConfig to use the new config you made for your dataset above.
+        data=LeRobotMyDataConfig(
+            repo_id="Virlus/fold_towel_64",
+            base_config=DataConfig(
+                # This flag determines whether we load the prompt (i.e. the task instruction) from the
+                # ``task`` field in the LeRobot dataset. If set to True, the prompt will show up in
+                # a field called ``prompt`` in the input dict. The recommended setting is True.
+                prompt_from_task=True,
+            ),
+            extra_delta_transform=True,
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        # Here you define which pre-trained checkpoint you want to load to initialize the model.
+        # This should match the model config you chose above -- i.e. in this case we use the pi0 base model.
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
+        # Check the base TrainConfig class for a full list of available hyperparameters.
+        num_train_steps=40_000,
+    ),
+    TrainConfig(
         name="pi0_libero_low_mem_finetune",
         # Here is an example of loading a pi0 model for LoRA fine-tuning.
         model=pi0_config.Pi0Config(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
@@ -3734,6 +2105,241 @@ _CONFIGS = [
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
     ),
+
+    ##########################################################
+    # Fine-tuning test.
+    ##########################################################
+
+    TrainConfig(
+        name="pi05_libero_test",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="StCzzZ/libero",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=30_000,
+    ),
+
+    ##########################################################
+    # Fine-tuning on my own configs.
+    ##########################################################
+    TrainConfig(
+        name="pi05_flexiv",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotMyDataConfig(
+            repo_id="Virlus/kitchen_100",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=64,
+        num_workers=4,
+        prefetch_size=4,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=2,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=40_000,
+    ),
+    TrainConfig(
+        name="pi05_flexiv_bimanual_umi",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=100, discrete_state_input=False),
+        data=LeRobotMyDataConfig(
+            repo_id="flexiv/sort_lego_129+1216+1217+1226_noapart+1230",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+            bimanual_robot=True,
+        ),
+        batch_size=32,
+        num_workers=8,
+        prefetch_size=8,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=4,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=40_000,
+    ),
+    ##########################################################
+    # Post-training with self-generated value estimation 
+    ##########################################################
+    ######### Value token attached to the action tokens (belongs to the action expert) ##########
+    # TrainConfig(
+    #     name="pi05_flexiv_suffix_value",
+    #     model=pi0_config.Pi0SuffixValueConfig(pi05=True, action_horizon=10, discrete_state_input=False, discrete_value=False, n_bins=256),
+    #     data=LeRobotMyDataValueConfig(
+    #         repo_id="Virlus/kitchen_100_value",
+    #         base_config=DataConfig(prompt_from_task=True),
+    #         extra_delta_transform=True,
+    #         extra_value_transform=False,
+    #         n_bins=256,
+    #     ),
+    #     batch_size=64,
+    #     num_workers=4,
+    #     prefetch_size=4,
+    #     device_prefetch=True,
+    #     pin_memory=True,
+    #     prefetch_factor=2,
+    #     persistent_workers=True,
+    #     save_interval=5000,
+    #     lr_schedule=_optimizer.CosineDecaySchedule(
+    #         warmup_steps=10_000,
+    #         peak_lr=5e-5,
+    #         decay_steps=1_000_000,
+    #         decay_lr=5e-5,
+    #     ),
+    #     optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+    #     ema_decay=0.999,
+    #     weight_loader=weight_loaders.Pi05ValueWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+    #     pytorch_weight_path="/path/to/your/pytorch_weight_path",
+    #     num_train_steps=40_000,
+    # ),
+    ######### Value token separated from the action tokens (belongs to a new PaliGemma model, a.k.a. value expert) ##########
+    TrainConfig(
+        name="pi05_flexiv_value_expert",
+        model=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=10, discrete_state_input=False, \
+            discrete_value=False, n_bins=256),
+        data=LeRobotMyDataValueConfig(
+            repo_id="Virlus/kitchen_expert_200_value",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+            extra_value_transform=False,
+            n_bins=256,
+        ),
+        batch_size=64,
+        num_workers=4,
+        prefetch_size=4,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=2,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.Pi05ValueExpertWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=40_000,
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(pi05=True, action_horizon=10, discrete_state_input=False, \
+            discrete_value=False, n_bins=256).get_freeze_filter(),
+        fsdp_devices=2,
+    ),
+    ######### Weighted BC with value inferred from pretrained value expert ##########
+    TrainConfig(
+        name="pi05_flexiv_finetune_with_value_expert",
+        model=pi0_config.Pi0ValueExpertConfig(
+            pi05=True, 
+            action_horizon=10, 
+            discrete_state_input=False,
+            discrete_value=False, 
+            n_bins=256,
+        ),
+        data=LeRobotMyDataRolloutConfig(
+            repo_id="Virlus/kitchen_rollout_70_cont",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+            extra_value_transform=False,
+            bimanual_robot=True,
+            n_bins=256,
+            use_next_obs=True,
+            # obs_sequence_keys=["left_wrist_image", "right_wrist_image", "state"],
+        ),
+        batch_size=64,
+        num_workers=4,
+        prefetch_size=4,
+        device_prefetch=True,
+        pin_memory=True,
+        prefetch_factor=2,
+        persistent_workers=True,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("/home/yuwenye/project/openpi/checkpoints/pi05_flexiv_value_expert/kitchen_100_value_expert_cont/39999/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=10_000,
+        freeze_filter=pi0_config.Pi0ValueExpertConfig(
+            pi05=True, 
+            action_horizon=10, 
+            discrete_state_input=False,
+            discrete_value=False, 
+            n_bins=256,
+        ).get_freeze_filter(freeze_value=True),
+        fsdp_devices=2,
+    ),
+    ######### Value token appended to the observation tokens (belongs to the prefix model) ##########
+    # TrainConfig(
+    #     name="pi05_flexiv_prefix_value",
+    #     model=pi0_config.Pi0PrefixValueConfig(pi05=True, action_horizon=10, discrete_state_input=False, discrete_value=False, n_bins=256),
+    #     data=LeRobotMyDataValueConfig(
+    #         repo_id="Virlus/kitchen_100_value",
+    #         base_config=DataConfig(prompt_from_task=True),
+    #         extra_delta_transform=True,
+    #         extra_value_transform=False,
+    #         n_bins=256,
+    #     ),
+    #     batch_size=64,
+    #     num_workers=4,
+    #     prefetch_size=4,
+    #     device_prefetch=True,
+    #     pin_memory=True,
+    #     prefetch_factor=2,
+    #     persistent_workers=True,
+    #     save_interval=5000,
+    #     lr_schedule=_optimizer.CosineDecaySchedule(
+    #         warmup_steps=10_000,
+    #         peak_lr=5e-5,
+    #         decay_steps=1_000_000,
+    #         decay_lr=5e-5,
+    #     ),
+    #     optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+    #     ema_decay=0.999,
+    #     weight_loader=weight_loaders.Pi05ValueWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+    #     pytorch_weight_path="/path/to/your/pytorch_weight_path",
+    #     num_train_steps=40_000,
+    # ),
     #
     # Fine-tuning Aloha configs.
     #
