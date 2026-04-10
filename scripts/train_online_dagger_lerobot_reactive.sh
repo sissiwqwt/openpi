@@ -2,7 +2,7 @@
 
 # Experiment configs
 USED_GPUS=1,2,3,4
-CONFIG_NAME=pi05_iPhoneSingle_towelv10_200_reactive
+CONFIG_NAME=pi05_iPhoneSingle_towelv11_100_reactive
 EXP_NAME=towelv11_100_online_run1
 INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv11_100/towelv11_100_run1/29999/params"
 # assert is an existing directory
@@ -12,8 +12,8 @@ if [ ! -d "${INIT_CHECKPOINT}" ]; then
 fi
 
 # Data configs
-LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towelv10_200_online_local
-ONLINE_REPO_ID=flexiv/towelv10_200_online
+LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towelv11_100_online_local
+ONLINE_REPO_ID=flexiv/towelv11_100_online
 FETCH_INTERVAL=1
 ROBOT_TYPE=single_iphone_flexiv
 FPS=10

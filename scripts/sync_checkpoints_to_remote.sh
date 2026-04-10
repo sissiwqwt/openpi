@@ -4,5 +4,5 @@ python scripts/sync_checkpoints_to_remote.py \
     --run-rsync-on-remote \
     --local-host-for-remote-pull 8.153.94.10 \
     --local-user-for-remote-pull wendi \
-    --checkpoint-dir /home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv10_200/towelv10_200_online \
+    --checkpoint-dir /home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv11_100_reactive/towelv11_100_online_run1 \
     --remote-dir /home/wangyi/Desktop/pi_ckpt
