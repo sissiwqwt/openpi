@@ -61,18 +61,21 @@ def make_reactive_attn_mask(input_mask, ar_mask, spec_modules):
     total_len = input_mask.shape[-1]
     state_token_count, action_token_count = spec_modules
     if state_token_count > 0:
-        attn_mask = attn_mask.at[:, -(state_token_count + action_token_count), -2 * (state_token_count + action_token_count) : -(state_token_count + action_token_count)].set(0)
-    attn_mask = attn_mask.at[:, :, -(state_token_count + action_token_count):].set(0)
-    attn_mask = attn_mask.at[:, 0:-2 * (state_token_count + action_token_count), -2 * (state_token_count + action_token_count):].set(0)
+        attn_mask = attn_mask.at[
+            :, -(state_token_count + action_token_count), -2 * (state_token_count + action_token_count) : -(state_token_count + action_token_count)
+        ].set(False)
+    attn_mask = attn_mask.at[:, :, -(state_token_count + action_token_count):].set(False)
+    attn_mask = attn_mask.at[:, 0:-2 * (state_token_count + action_token_count), -2 * (state_token_count + action_token_count):].set(False)
     for i in range(action_token_count):
         mask_row = jnp.array(
             [
-                1
+                True
                 if k < (total_len - 2 * (state_token_count + action_token_count))
                 or (k >= total_len - (state_token_count + action_token_count + i) and k < total_len - i)
-                else 0
+                else False
                 for k in range(total_len)
-            ]
+            ],
+            dtype=bool,
         )
         attn_mask = attn_mask.at[:, -i - 1].set(mask_row)
 
@@ -85,9 +88,9 @@ def make_cross_attn_mask(spec_modules):
     attn_mask = jnp.zeros((batch_size, 1, s1, s2), dtype=bool)
     for i in range(s1):
         if s1 == s2 + 1:
-            mask_row = jnp.array([1 if k <= (i - s3 - 1) else 0 for k in range(s2)])
+            mask_row = jnp.array([k <= (i - s3 - 1) for k in range(s2)], dtype=bool)
         else:
-            mask_row = jnp.array([1 if k <= (i - s3) else 0 for k in range(s2)])
+            mask_row = jnp.array([k <= (i - s3) for k in range(s2)], dtype=bool)
         attn_mask = attn_mask.at[:, 0, i].set(mask_row)
     return attn_mask
 

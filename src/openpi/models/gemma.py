@@ -366,16 +366,19 @@ class Block(nn.Module):
         xs = [_gated_residual(x, y, gate) for x, y, gate in zip(xs, post_attn, gates, strict=True)]
         xs = sharding.activation_sharding_constraint(xs)
 
-        pre_cross_attn = []
-        for i, x in enumerate([xs[-1], memory]):
-            if x is not None:
-                x, _ = RMSNorm(name=_name("pre_cross_attention_norm", i))(x, None)  # noqa: PLW2901
-            pre_cross_attn.append(x)
-        pre_cross_attn = sharding.activation_sharding_constraint(pre_cross_attn)
-        cross_attn = CrossAttention(cross_config=self.cross_config, name="cross_attn")
-        post_cross_attn = cross_attn(pre_cross_attn, cross_positions, cross_attn_mask)
-        xs[-1] = jax.tree.map(lambda x, y: x + y, xs[-1], post_cross_attn)
-        xs = sharding.activation_sharding_constraint(xs)
+        if len(xs) <= 2:
+            pass 
+        else:
+            pre_cross_attn = []
+            for i, x in enumerate([xs[-1], memory]):
+                if x is not None:
+                    x, _ = RMSNorm(name=_name("pre_cross_attention_norm", i))(x, None)  # noqa: PLW2901
+                pre_cross_attn.append(x)
+            pre_cross_attn = sharding.activation_sharding_constraint(pre_cross_attn)
+            cross_attn = CrossAttention(cross_config=self.cross_config, name="cross_attn")
+            post_cross_attn = cross_attn(pre_cross_attn, cross_positions, cross_attn_mask)
+            xs[-1] = jax.tree.map(lambda x, y: x + y, xs[-1], post_cross_attn)
+            xs = sharding.activation_sharding_constraint(xs)
 
         out = []
         gates = []
