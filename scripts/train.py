@@ -88,8 +88,6 @@ def maybe_copy_reactive_expert_params(
     if not enabled:
         return state
 
-    copied = 0
-
     def _clone_value(value: Any) -> Any:
         if isinstance(value, dict):
             return {k: _clone_value(v) for k, v in value.items()}
@@ -100,35 +98,45 @@ def maybe_copy_reactive_expert_params(
         #     return sum(_count_tensors(v) for v in value.values())
         return 1
 
-    def _align_reactive_params(tree: dict[str, Any]) -> dict[str, Any]:
-        nonlocal copied
+    def _align_reactive_params(tree: dict[str, Any], *, track_count: bool) -> tuple[dict[str, Any], int]:
+        copied = 0
 
         if not isinstance(tree, dict):
-            return tree
+            return tree, copied
 
         for key in list(tree.keys()):
             if key.endswith("_2"):
                 src_key = f"{key[:-2]}_1"
                 if src_key in tree:
                     tree[key] = _clone_value(tree[src_key])
-                    copied += _count_tensors(tree[src_key])
+                    if track_count:
+                        copied += _count_tensors(tree[src_key])
 
         for key, value in tree.items():
             if isinstance(value, dict):
-                tree[key] = _align_reactive_params(value)
-        return tree
+                tree[key], child_copied = _align_reactive_params(value, track_count=track_count)
+                copied += child_copied
+        return tree, copied
 
-    model = nnx.merge(state.model_def, state.params)
-    graphdef, model_state = nnx.split(model)
-    params_dict = _align_reactive_params(model_state.to_pure_dict())
-    model_state.replace_by_pure_dict(params_dict)
-    model = nnx.merge(graphdef, model_state)
+    def _copy_state(params: nnx.State | None, *, track_count: bool) -> tuple[nnx.State | None, int]:
+        if params is None:
+            return None, 0
+
+        model = nnx.merge(state.model_def, params)
+        graphdef, model_state = nnx.split(model)
+        params_dict, copied = _align_reactive_params(model_state.to_pure_dict(), track_count=track_count)
+        model_state.replace_by_pure_dict(params_dict)
+        model = nnx.merge(graphdef, model_state)
+        return nnx.state(model), copied
+
+    params, copied = _copy_state(state.params, track_count=True)
+    ema_params, _ = _copy_state(state.ema_params, track_count=False)
 
     if copied > 0:
         logging.info("Copied %d reactive expert parameter tensors from action expert.", copied)
     else:
         logging.warning("Reactive expert copy enabled, but no *_2 params were found.")
-    return dataclasses.replace(state, params=nnx.state(model))
+    return dataclasses.replace(state, params=params, ema_params=ema_params)
 
 
 @at.typecheck
