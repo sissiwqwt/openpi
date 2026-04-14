@@ -6,6 +6,7 @@ This converter is configuration-driven and supports:
 - extra aligned features such as `left_wrench`
 - optional aligned control flags with configurable frame dropping for switching states
 - per-feature multi-stream composition for single-arm and future dual-arm data
+- per-episode or merged-dataset export layouts
 - anomaly checks and timestamp alignment against the shortest image stream
 """
 
@@ -49,6 +50,10 @@ EPISODE_DONE_MARKER_NAMES = (".done", ".down")
 EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
 DEFAULT_FPS = 30
 DEFAULT_FRAME_DOWNSAMPLE = 3
+OUTPUT_LAYOUT_PER_EPISODE = "per-episode"
+OUTPUT_LAYOUT_MERGED = "merged"
+OUTPUT_LAYOUT_CHOICES = (OUTPUT_LAYOUT_PER_EPISODE, OUTPUT_LAYOUT_MERGED)
+DEFAULT_OUTPUT_LAYOUT = OUTPUT_LAYOUT_PER_EPISODE
 
 @dataclass(frozen=True)
 class FeatureStreamSpec:
@@ -127,6 +132,12 @@ def create_episode_dataset(
         image_writer_threads=0,
         image_writer_processes=0,
     )
+
+
+def clear_dataset_episode_buffer(dataset: LeRobotDataset) -> None:
+    clear_episode_buffer = getattr(dataset, "clear_episode_buffer", None)
+    if callable(clear_episode_buffer):
+        clear_episode_buffer()
 
 
 def downsample_reference_timestamps(reference_timestamps: np.ndarray, factor: int) -> np.ndarray:
@@ -1034,6 +1045,7 @@ class Converter:
         enable_anomaly_detection: bool = True,
         push_to_hub: bool = False,
         max_time_diff_ms: float = 50.0,
+        output_layout: str = DEFAULT_OUTPUT_LAYOUT,
     ):
         self.config = config
         self.repo_id = str(repo_id)
@@ -1046,6 +1058,7 @@ class Converter:
         self.enable_anomaly_detection = enable_anomaly_detection
         self.push_to_hub = push_to_hub
         self.max_time_diff_ms = max_time_diff_ms
+        self.output_layout = output_layout
         self.anomaly_detection_config = self.config.get("anomaly_detection", {})
 
     def process_episode(
@@ -1114,9 +1127,35 @@ class Converter:
 
     def run(self) -> None:
         if self.push_to_hub:
-            raise ValueError("Per-episode export does not support --push-to-hub")
+            raise ValueError("This converter does not support --push-to-hub")
 
         jobs = extract_episode_jobs(self.config, self.features)
+        if self.output_layout == OUTPUT_LAYOUT_MERGED:
+            dataset = create_episode_dataset(
+                repo_id=self.repo_id,
+                root=self.output_path,
+                robot_type=self.robot_type,
+                fps=self.fps,
+                features=self.dataset_features,
+            )
+            try:
+                for job in tqdm(jobs, desc="Processing episodes"):
+                    try:
+                        saved_frames = self.process_episode(dataset, job)
+                        logger.info(
+                            "Episode %s converted with %d frames",
+                            job.episode_dir.name,
+                            saved_frames,
+                        )
+                    except Exception as exc:
+                        clear_dataset_episode_buffer(dataset)
+                        logger.error("Failed to process %s: %s", job.episode_dir, exc)
+            finally:
+                finalize = getattr(dataset, "finalize", None)
+                if callable(finalize):
+                    finalize()
+            return
+
         for job in tqdm(jobs, desc="Processing episodes"):
             dataset_root = self.output_path / job.episode_dir.name
             if dataset_root.exists():
@@ -1166,6 +1205,7 @@ def main(args: argparse.Namespace) -> None:
         enable_anomaly_detection=not args.disable_anomaly_detection,
         push_to_hub=args.push_to_hub,
         max_time_diff_ms=args.max_time_diff_ms,
+        output_layout=args.output_layout,
     ).run()
 
 
@@ -1191,6 +1231,13 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_OUTPUT_PATH,
         help="Explicit dataset output path")
+    parser.add_argument(
+        "--output-layout",
+        type=str,
+        choices=OUTPUT_LAYOUT_CHOICES,
+        default=DEFAULT_OUTPUT_LAYOUT,
+        help="Write one dataset per episode or append all episodes into one dataset root",
+    )
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Dataset FPS metadata")
     parser.add_argument(
         "--frame-downsample",

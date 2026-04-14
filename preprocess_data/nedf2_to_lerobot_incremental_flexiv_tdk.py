@@ -1,10 +1,10 @@
 """
-Incrementally convert NEDF2 Flexiv TDK episodes into per-episode LeRobot datasets.
+Incrementally convert NEDF2 Flexiv TDK episodes into LeRobot datasets.
 
 Each source episode is processed only after a completion marker appears. `.done` is the
-preferred marker and legacy `.down` is accepted for compatibility. Converted output is
-written into one dataset directory per episode under the chosen output root, and each
-successfully written output dataset is marked with its own `.done` file.
+preferred marker and legacy `.down` is accepted for compatibility. Converted output can
+either be written into one dataset directory per episode under the chosen output root or
+appended into a single merged LeRobot dataset root.
 """
 
 from __future__ import annotations
@@ -22,11 +22,16 @@ from typing import Any
 from nedf2_to_lerobot_offline_flexiv_tdk import (
     DEFAULT_FPS,
     DEFAULT_FRAME_DOWNSAMPLE,
+    DEFAULT_OUTPUT_LAYOUT,
     LeRobotDataset,
     NEDF2EpisodeAnomalyDetector,
+    OUTPUT_LAYOUT_MERGED,
+    OUTPUT_LAYOUT_CHOICES,
+    OUTPUT_LAYOUT_PER_EPISODE,
     add_aligned_frames_to_dataset,
     build_dataset_features,
     build_feature_stream_specs,
+    clear_dataset_episode_buffer,
     create_episode_dataset,
     downsample_reference_timestamps,
     infer_robot_type,
@@ -53,7 +58,7 @@ except Exception:
     logger = logging.getLogger(__name__)
 
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 DEFAULT_STATE_FILE_NAME = "nedf_incremental_state.json"
 EPISODE_DONE_MARKER_NAMES = (".done", ".down")
 EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
@@ -62,6 +67,8 @@ DEFAULT_CONFIG_PATH = Path("preprocess_data/configs/flexiv_tdk_test.yaml")
 DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_incremental")
 DEFAULT_SOURCE_DIR = Path("dataset_nedf2")
 DEFAULT_OUTPUT_PATH = Path("dataset_lerobot")
+MERGED_OUTPUT_DONE_MARKER_DIR_NAME = ".episodes_done"
+MERGED_DATASET_KEY = "__merged__"
 
 @dataclass(frozen=True)
 class EpisodeSignature:
@@ -227,7 +234,41 @@ def decide_episode_readiness(
     return ScanDecision(True, "ready", signature)
 
 
-def validate_output_root(output_path: Path, state_file_name: str) -> Path:
+def read_total_episodes(info_path: Path) -> int | None:
+    if not info_path.exists():
+        return None
+    payload = json.loads(info_path.read_text(encoding="utf-8"))
+    return int(payload.get("total_episodes", 0))
+
+
+def merged_state_path(output_path: Path, state_file_name: str) -> Path:
+    return output_path.parent / f".{output_path.name}.{state_file_name}"
+
+
+def merged_done_marker_dir(output_path: Path) -> Path:
+    return output_path.parent / f".{output_path.name}{MERGED_OUTPUT_DONE_MARKER_DIR_NAME}"
+
+
+def validate_output_root(output_path: Path, state_file_name: str, output_layout: str) -> Path:
+    if output_layout == OUTPUT_LAYOUT_MERGED:
+        state_path = merged_state_path(output_path, state_file_name)
+        if not output_path.exists():
+            return state_path
+
+        if output_path.is_file():
+            raise ValueError(f"Output path must be a directory: {output_path}")
+
+        info_path = output_path / "meta" / "info.json"
+        if info_path.exists():
+            return state_path
+
+        entries = list(output_path.iterdir())
+        if entries:
+            raise ValueError(
+                f"Output path {output_path} already contains data but is not a merged LeRobot dataset root"
+            )
+        return state_path
+
     if not output_path.exists():
         return output_path / state_file_name
 
@@ -283,6 +324,7 @@ class IncrementalStateStore:
         source_dir: Path,
         config_path: Path,
         data_key: str,
+        output_layout: str,
         reset_state: bool = False,
     ) -> None:
         self.path = path
@@ -292,6 +334,7 @@ class IncrementalStateStore:
             "source_dir": str(source_dir.resolve()),
             "config_path": str(config_path.resolve()),
             "data_key": data_key,
+            "output_layout": output_layout,
             "episodes": {},
             "last_scan_at": None,
         }
@@ -308,7 +351,7 @@ class IncrementalStateStore:
         if loaded.get("version") != STATE_VERSION:
             raise ValueError(f"Unsupported state version in {self.path}")
 
-        for key in ("repo_name", "source_dir", "config_path", "data_key"):
+        for key in ("repo_name", "source_dir", "config_path", "data_key", "output_layout"):
             if loaded.get(key) != self.payload[key]:
                 raise ValueError(
                     f"State file {self.path} does not match current {key}: "
@@ -341,26 +384,52 @@ class DatasetManager:
         dataset_features: dict[str, Any],
         fps: int,
         robot_type: str,
+        output_layout: str,
+        state_file_name: str,
     ) -> None:
         self.repo_id = repo_id
         self.output_path = output_path
         self.dataset_features = dataset_features
         self.fps = fps
         self.robot_type = robot_type
+        self.output_layout = output_layout
+        self.state_file_name = state_file_name
         self.dataset: LeRobotDataset | None = None
-        self.current_episode_name: str | None = None
+        self.current_dataset_key: str | None = None
+
+    def dataset_key_for_episode(self, episode_name: str) -> str:
+        if self.output_layout == OUTPUT_LAYOUT_MERGED:
+            return MERGED_DATASET_KEY
+        return episode_name
 
     def dataset_root_for_episode(self, episode_name: str) -> Path:
+        if self.output_layout == OUTPUT_LAYOUT_MERGED:
+            return self.output_path
         return self.output_path / episode_name
 
     def done_marker_path_for_episode(self, episode_name: str) -> Path:
+        if self.output_layout == OUTPUT_LAYOUT_MERGED:
+            return merged_done_marker_dir(self.output_path) / f"{episode_name}.done"
         return self.dataset_root_for_episode(episode_name) / OUTPUT_DATASET_DONE_MARKER_NAME
 
     def _read_total_episodes(self, info_path: Path) -> int | None:
-        if not info_path.exists():
-            return None
-        payload = json.loads(info_path.read_text(encoding="utf-8"))
-        return int(payload.get("total_episodes", 0))
+        return read_total_episodes(info_path)
+
+    def _merged_ignored_entry_names(self) -> set[str]:
+        return {self.state_file_name, MERGED_OUTPUT_DONE_MARKER_DIR_NAME}
+
+    def _cleanup_empty_dataset_root(self, dataset_root: Path) -> None:
+        if self.output_layout != OUTPUT_LAYOUT_MERGED:
+            shutil.rmtree(dataset_root)
+            return
+
+        for child in dataset_root.iterdir():
+            if child.name in self._merged_ignored_entry_names():
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
 
     def get_existing_episode_count(self, episode_name: str) -> int | None:
         return self._read_total_episodes(self.dataset_root_for_episode(episode_name) / "meta" / "info.json")
@@ -378,15 +447,18 @@ class DatasetManager:
             marker_path.unlink()
 
     def remove_dataset_root(self, episode_name: str) -> None:
+        if self.output_layout == OUTPUT_LAYOUT_MERGED:
+            return
         dataset_root = self.dataset_root_for_episode(episode_name)
         if dataset_root.exists():
             shutil.rmtree(dataset_root)
 
     def ensure_open(self, episode_name: str) -> LeRobotDataset:
-        if self.dataset is not None and self.current_episode_name == episode_name:
+        dataset_key = self.dataset_key_for_episode(episode_name)
+        if self.dataset is not None and self.current_dataset_key == dataset_key:
             return self.dataset
 
-        if self.dataset is not None and self.current_episode_name != episode_name:
+        if self.dataset is not None and self.current_dataset_key != dataset_key:
             self.finalize_and_close()
 
         dataset_root = self.dataset_root_for_episode(episode_name)
@@ -396,17 +468,26 @@ class DatasetManager:
             total_episodes = self._read_total_episodes(info_path)
             if total_episodes and total_episodes > 0:
                 self.dataset = LeRobotDataset(repo_id=self.repo_id, root=dataset_root)
-                self.current_episode_name = episode_name
+                self.current_dataset_key = dataset_key
                 return self.dataset
-            shutil.rmtree(dataset_root)
+            self._cleanup_empty_dataset_root(dataset_root)
 
         dataset_root.parent.mkdir(parents=True, exist_ok=True)
         if dataset_root.exists():
             if dataset_root.is_file():
                 raise ValueError(f"Output path must be a directory: {dataset_root}")
-            if any(True for _ in dataset_root.iterdir()):
+            if self.output_layout == OUTPUT_LAYOUT_MERGED:
+                remaining_entries = [
+                    entry
+                    for entry in dataset_root.iterdir()
+                    if entry.name not in self._merged_ignored_entry_names()
+                ]
+            else:
+                remaining_entries = list(dataset_root.iterdir())
+            if remaining_entries:
                 raise ValueError(f"Output path exists but is not a clean dataset root: {dataset_root}")
-            dataset_root.rmdir()
+            if self.output_layout != OUTPUT_LAYOUT_MERGED:
+                dataset_root.rmdir()
 
         self.dataset = create_episode_dataset(
             repo_id=self.repo_id,
@@ -415,14 +496,14 @@ class DatasetManager:
             fps=self.fps,
             features=self.dataset_features,
         )
-        self.current_episode_name = episode_name
+        self.current_dataset_key = dataset_key
         return self.dataset
 
     def clear_episode_buffer(self) -> None:
         if self.dataset is None:
             return
         try:
-            self.dataset.clear_episode_buffer()
+            clear_dataset_episode_buffer(self.dataset)
         except Exception:
             logger.exception("Failed to clear dataset episode buffer")
 
@@ -433,7 +514,7 @@ class DatasetManager:
         if callable(finalize):
             finalize()
         self.dataset = None
-        self.current_episode_name = None
+        self.current_dataset_key = None
 
 
 class IncrementalConverter:
@@ -454,6 +535,7 @@ class IncrementalConverter:
         reset_state: bool,
         poll_interval: float,
         enable_anomaly_detection: bool,
+        output_layout: str,
     ) -> None:
         self.config_data = config_data
         self.config_path = config_path
@@ -466,6 +548,7 @@ class IncrementalConverter:
         self.max_time_diff_ms = max_time_diff_ms
         self.poll_interval = poll_interval
         self.enable_anomaly_detection = enable_anomaly_detection
+        self.output_layout = output_layout
         self.features = normalize_features(self.config_data["features"])
         self.dataset_features = build_dataset_features(self.features)
         self.robot_type = robot_type or infer_robot_type(self.features)
@@ -481,13 +564,30 @@ class IncrementalConverter:
             template["feature_builders"],
         )
 
-        self.state_path = validate_output_root(self.output_path, state_file_name)
+        self.state_path = validate_output_root(self.output_path, state_file_name, self.output_layout)
+        existing_total_episodes = read_total_episodes(self.output_path / "meta" / "info.json")
+        if (
+            self.output_layout == OUTPUT_LAYOUT_MERGED
+            and existing_total_episodes is not None
+            and existing_total_episodes > 0
+        ):
+            if reset_state:
+                raise ValueError(
+                    "Cannot use --reset-state with a non-empty merged dataset output. "
+                    "Use a new output path if you need to rebuild it."
+                )
+            if not self.state_path.exists():
+                raise ValueError(
+                    "Merged output dataset already exists but the incremental state file is missing. "
+                    "Cannot safely infer which source episodes were already converted."
+                )
         self.state = IncrementalStateStore(
             path=self.state_path,
             repo_name=self.repo_id,
             source_dir=self.source_dir,
             config_path=self.config_path,
             data_key=self.data_key,
+            output_layout=self.output_layout,
             reset_state=reset_state,
         )
         self.dataset_manager = DatasetManager(
@@ -496,6 +596,8 @@ class IncrementalConverter:
             dataset_features=self.dataset_features,
             fps=self.fps,
             robot_type=self.robot_type,
+            output_layout=self.output_layout,
+            state_file_name=state_file_name,
         )
 
     def process_episode(self, episode_dir: Path, dataset: LeRobotDataset) -> ConversionResult:
@@ -631,17 +733,18 @@ class IncrementalConverter:
         self.state.update_episode(episode_dir.name, **payload)
 
     def process_ready_episode(self, episode_dir: Path, signature: EpisodeSignature) -> bool:
-        existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
-        if existing_episode_count is not None and existing_episode_count > 0:
-            self.dataset_manager.write_completion_marker(episode_dir.name)
-            self._record_success(
-                episode_dir=episode_dir,
-                signature=signature,
-                dataset_episode_index=max(0, existing_episode_count - 1),
-                saved_frames=0,
-                processing_duration_s=0.0,
-            )
-            return True
+        if self.output_layout == OUTPUT_LAYOUT_PER_EPISODE:
+            existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
+            if existing_episode_count is not None and existing_episode_count > 0:
+                self.dataset_manager.write_completion_marker(episode_dir.name)
+                self._record_success(
+                    episode_dir=episode_dir,
+                    signature=signature,
+                    dataset_episode_index=max(0, existing_episode_count - 1),
+                    saved_frames=0,
+                    processing_duration_s=0.0,
+                )
+                return True
 
         self.dataset_manager.remove_completion_marker(episode_dir.name)
         dataset = self.dataset_manager.ensure_open(episode_dir.name)
@@ -702,15 +805,37 @@ class IncrementalConverter:
             previous_entry = self.state.get_episode(episode_dir.name)
             if previous_entry and previous_entry.get("status") == "converted":
                 existing_episode_count = self.dataset_manager.get_existing_episode_count(episode_dir.name)
-                if existing_episode_count is None or existing_episode_count <= 0:
-                    logger.warning(
-                        "State marks %s converted but output dataset is missing or empty at %s; reprocessing",
-                        episode_dir.name,
-                        self.dataset_manager.dataset_root_for_episode(episode_dir.name),
-                    )
-                    previous_entry = None
-                elif not self.dataset_manager.has_completion_marker(episode_dir.name):
-                    self.dataset_manager.write_completion_marker(episode_dir.name)
+                if self.output_layout == OUTPUT_LAYOUT_PER_EPISODE:
+                    if existing_episode_count is None or existing_episode_count <= 0:
+                        logger.warning(
+                            "State marks %s converted but output dataset is missing or empty at %s; reprocessing",
+                            episode_dir.name,
+                            self.dataset_manager.dataset_root_for_episode(episode_dir.name),
+                        )
+                        previous_entry = None
+                    elif not self.dataset_manager.has_completion_marker(episode_dir.name):
+                        self.dataset_manager.write_completion_marker(episode_dir.name)
+                else:
+                    dataset_episode_index = previous_entry.get("dataset_episode_index")
+                    if dataset_episode_index is None:
+                        logger.warning(
+                            "State marks %s converted but is missing dataset_episode_index; reprocessing",
+                            episode_dir.name,
+                        )
+                        previous_entry = None
+                    elif (
+                        existing_episode_count is None
+                        or existing_episode_count <= int(dataset_episode_index)
+                    ):
+                        logger.warning(
+                            "State marks %s converted but merged output dataset at %s is missing episode index %s; reprocessing",
+                            episode_dir.name,
+                            self.dataset_manager.dataset_root_for_episode(episode_dir.name),
+                            dataset_episode_index,
+                        )
+                        previous_entry = None
+                    elif not self.dataset_manager.has_completion_marker(episode_dir.name):
+                        self.dataset_manager.write_completion_marker(episode_dir.name)
             decision = decide_episode_readiness(episode_dir, previous_entry)
             if not decision.ready:
                 if previous_entry and decision.reason in {"already converted", "failed and unchanged"}:
@@ -759,6 +884,7 @@ def main(args: argparse.Namespace) -> None:
         reset_state=args.reset_state,
         poll_interval=args.poll_interval,
         enable_anomaly_detection=not args.disable_anomaly_detection,
+        output_layout=args.output_layout,
     )
     converter.run()
 
@@ -792,6 +918,13 @@ if __name__ == "__main__":
         type=str,
         default=DEFAULT_OUTPUT_PATH,
         help="Explicit dataset output path")
+    parser.add_argument(
+        "--output-layout",
+        type=str,
+        choices=OUTPUT_LAYOUT_CHOICES,
+        default=DEFAULT_OUTPUT_LAYOUT,
+        help="Write one dataset per episode or append all episodes into one dataset root",
+    )
     parser.add_argument("--data-key", type=str, default=None, help="Select one entry from config.data")
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Dataset FPS metadata")
     parser.add_argument(
