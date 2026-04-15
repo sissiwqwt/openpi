@@ -305,7 +305,12 @@ class Pi0(_model.BaseModel):
             wrench_mask = jnp.zeros((batch_size,), dtype=jnp.bool_)
         else:
             wrench = observation.wrench
-            wrench_mask = observation.wrench_mask
+            # Older or partially transformed datasets may provide wrench values
+            # without an explicit batch-level validity mask.
+            if observation.wrench_mask is None:
+                wrench_mask = jnp.ones((wrench.shape[0],), dtype=jnp.bool_)
+            else:
+                wrench_mask = observation.wrench_mask
         return self.PaliGemma.wrench_gru(wrench) * wrench_mask[:, None, None]
 
     @override
