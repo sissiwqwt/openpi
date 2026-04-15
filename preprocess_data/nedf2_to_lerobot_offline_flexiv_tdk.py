@@ -273,7 +273,30 @@ def build_feature_stream_specs(
     return specs
 
 
-def prepare_template(template: dict[str, Any], features: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def configure_actions_builder_from_state(prepared: dict[str, Any]) -> None:
+    feature_builders = dict(prepared.get("feature_builders", {}))
+    state_builder = feature_builders.get("state")
+
+    if state_builder is not None:
+        feature_builders["actions"] = dict(state_builder)
+        prepared["feature_builders"] = feature_builders
+        return
+
+    if "state" not in prepared["feat"]:
+        raise ValueError(
+            "Cannot use NEDF state as LeRobot action: no 'state' feature builder or feat mapping found"
+        )
+
+    feature_builders["actions"] = {"source": "state"}
+    prepared["feature_builders"] = feature_builders
+
+
+def prepare_template(
+    template: dict[str, Any],
+    features: dict[str, dict[str, Any]],
+    *,
+    use_state_as_action: bool = False,
+) -> dict[str, Any]:
     prepared = dict(template)
     prepared["feat"] = dict(prepared.get("feat", {}))
     prepared["latency"] = dict(prepared.get("latency", {}))
@@ -286,6 +309,9 @@ def prepare_template(template: dict[str, Any], features: dict[str, dict[str, Any
 
     if not prepared.get("task"):
         raise ValueError("Each dataset template must define a non-empty task")
+
+    if use_state_as_action:
+        configure_actions_builder_from_state(prepared)
 
     build_feature_stream_specs(
         features,
@@ -997,6 +1023,8 @@ class NEDF2EpisodeAnomalyDetector:
 def extract_episode_jobs(
     config_data: dict[str, Any],
     features: dict[str, dict[str, Any]],
+    *,
+    use_state_as_action: bool,
 ) -> list[EpisodeJob]:
     data_section = config_data.get("data")
     if not isinstance(data_section, dict) or not data_section:
@@ -1004,7 +1032,11 @@ def extract_episode_jobs(
 
     jobs: list[EpisodeJob] = []
     for dataset_root, template in data_section.items():
-        prepared = prepare_template(template, features)
+        prepared = prepare_template(
+            template,
+            features,
+            use_state_as_action=use_state_as_action,
+        )
         dataset_path = Path(dataset_root)
         episode_dirs = sorted(
             [path for path in dataset_path.glob("episode_*") if path.is_dir()],
@@ -1046,6 +1078,7 @@ class Converter:
         push_to_hub: bool = False,
         max_time_diff_ms: float = 50.0,
         output_layout: str = DEFAULT_OUTPUT_LAYOUT,
+        use_state_as_action: bool = True,
     ):
         self.config = config
         self.repo_id = str(repo_id)
@@ -1059,6 +1092,7 @@ class Converter:
         self.push_to_hub = push_to_hub
         self.max_time_diff_ms = max_time_diff_ms
         self.output_layout = output_layout
+        self.use_state_as_action = use_state_as_action
         self.anomaly_detection_config = self.config.get("anomaly_detection", {})
 
     def process_episode(
@@ -1129,7 +1163,11 @@ class Converter:
         if self.push_to_hub:
             raise ValueError("This converter does not support --push-to-hub")
 
-        jobs = extract_episode_jobs(self.config, self.features)
+        jobs = extract_episode_jobs(
+            self.config,
+            self.features,
+            use_state_as_action=self.use_state_as_action,
+        )
         if self.output_layout == OUTPUT_LAYOUT_MERGED:
             dataset = create_episode_dataset(
                 repo_id=self.repo_id,
@@ -1206,6 +1244,7 @@ def main(args: argparse.Namespace) -> None:
         push_to_hub=args.push_to_hub,
         max_time_diff_ms=args.max_time_diff_ms,
         output_layout=args.output_layout,
+        use_state_as_action=args.use_state_as_action,
     ).run()
 
 
@@ -1256,6 +1295,12 @@ if __name__ == "__main__":
         "--disable-anomaly-detection",
         action="store_true",
         help="Disable anomaly checks before conversion",
+    )
+    parser.add_argument(
+        "--use-state-as-action",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use NEDF state to populate LeRobot actions instead of NEDF action",
     )
     parser.add_argument("--push-to-hub", action="store_true", help="Push the dataset after conversion")
     main(parser.parse_args())
