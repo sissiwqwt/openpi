@@ -291,11 +291,30 @@ def configure_actions_builder_from_state(prepared: dict[str, Any]) -> None:
     prepared["feature_builders"] = feature_builders
 
 
+def configure_actions_builder_from_command(prepared: dict[str, Any]) -> None:
+    feature_builders = dict(prepared.get("feature_builders", {}))
+    command_builder = feature_builders.get("command")
+
+    if command_builder is not None:
+        feature_builders["actions"] = dict(command_builder)
+        prepared["feature_builders"] = feature_builders
+        return
+
+    if "command" not in prepared["feat"]:
+        raise ValueError(
+            "Cannot use NEDF command as LeRobot action: no 'command' feature builder or feat mapping found"
+        )
+
+    feature_builders["actions"] = {"source": "command"}
+    prepared["feature_builders"] = feature_builders
+
+
 def prepare_template(
     template: dict[str, Any],
     features: dict[str, dict[str, Any]],
     *,
     use_state_as_action: bool = False,
+    use_command_as_action: bool = True,
 ) -> dict[str, Any]:
     prepared = dict(template)
     prepared["feat"] = dict(prepared.get("feat", {}))
@@ -310,7 +329,9 @@ def prepare_template(
     if not prepared.get("task"):
         raise ValueError("Each dataset template must define a non-empty task")
 
-    if use_state_as_action:
+    if use_command_as_action:
+        configure_actions_builder_from_command(prepared)
+    elif use_state_as_action:
         configure_actions_builder_from_state(prepared)
 
     build_feature_stream_specs(
@@ -1025,6 +1046,7 @@ def extract_episode_jobs(
     features: dict[str, dict[str, Any]],
     *,
     use_state_as_action: bool,
+    use_command_as_action: bool,
 ) -> list[EpisodeJob]:
     data_section = config_data.get("data")
     if not isinstance(data_section, dict) or not data_section:
@@ -1036,6 +1058,7 @@ def extract_episode_jobs(
             template,
             features,
             use_state_as_action=use_state_as_action,
+            use_command_as_action=use_command_as_action,
         )
         dataset_path = Path(dataset_root)
         episode_dirs = sorted(
@@ -1078,7 +1101,8 @@ class Converter:
         push_to_hub: bool = False,
         max_time_diff_ms: float = 50.0,
         output_layout: str = DEFAULT_OUTPUT_LAYOUT,
-        use_state_as_action: bool = True,
+        use_state_as_action: bool = False,
+        use_command_as_action: bool = True,
     ):
         self.config = config
         self.repo_id = str(repo_id)
@@ -1093,6 +1117,7 @@ class Converter:
         self.max_time_diff_ms = max_time_diff_ms
         self.output_layout = output_layout
         self.use_state_as_action = use_state_as_action
+        self.use_command_as_action = use_command_as_action
         self.anomaly_detection_config = self.config.get("anomaly_detection", {})
 
     def process_episode(
@@ -1167,6 +1192,7 @@ class Converter:
             self.config,
             self.features,
             use_state_as_action=self.use_state_as_action,
+            use_command_as_action=self.use_command_as_action,
         )
         if self.output_layout == OUTPUT_LAYOUT_MERGED:
             dataset = create_episode_dataset(
@@ -1245,6 +1271,7 @@ def main(args: argparse.Namespace) -> None:
         max_time_diff_ms=args.max_time_diff_ms,
         output_layout=args.output_layout,
         use_state_as_action=args.use_state_as_action,
+        use_command_as_action=args.use_command_as_action,
     ).run()
 
 
@@ -1299,8 +1326,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--use-state-as-action",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Use NEDF state to populate LeRobot actions instead of NEDF action",
+    )
+    parser.add_argument(
+        "--use-command-as-action",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use NEDF command to populate LeRobot actions instead of NEDF action",
     )
     parser.add_argument("--push-to-hub", action="store_true", help="Push the dataset after conversion")
     main(parser.parse_args())

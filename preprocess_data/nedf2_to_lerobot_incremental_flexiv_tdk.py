@@ -326,6 +326,7 @@ class IncrementalStateStore:
         data_key: str,
         output_layout: str,
         use_state_as_action: bool,
+        use_command_as_action: bool,
         reset_state: bool = False,
     ) -> None:
         self.path = path
@@ -337,6 +338,7 @@ class IncrementalStateStore:
             "data_key": data_key,
             "output_layout": output_layout,
             "use_state_as_action": use_state_as_action,
+            "use_command_as_action": use_command_as_action,
             "episodes": {},
             "last_scan_at": None,
         }
@@ -367,7 +369,15 @@ class IncrementalStateStore:
                 f"saved={loaded_use_state_as_action!r}, current={self.payload['use_state_as_action']!r}. "
                 "Use --reset-state to rebuild the state file."
             )
+        loaded_use_command_as_action = loaded.get("use_command_as_action", False)
+        if loaded_use_command_as_action != self.payload["use_command_as_action"]:
+            raise ValueError(
+                f"State file {self.path} does not match current use_command_as_action: "
+                f"saved={loaded_use_command_as_action!r}, current={self.payload['use_command_as_action']!r}. "
+                "Use --reset-state to rebuild the state file."
+            )
         loaded["use_state_as_action"] = loaded_use_state_as_action
+        loaded["use_command_as_action"] = loaded_use_command_as_action
         self.payload = loaded
 
     def maybe_persist(self) -> None:
@@ -547,6 +557,7 @@ class IncrementalConverter:
         enable_anomaly_detection: bool,
         output_layout: str,
         use_state_as_action: bool,
+        use_command_as_action: bool,
     ) -> None:
         self.config_data = config_data
         self.config_path = config_path
@@ -561,6 +572,7 @@ class IncrementalConverter:
         self.enable_anomaly_detection = enable_anomaly_detection
         self.output_layout = output_layout
         self.use_state_as_action = use_state_as_action
+        self.use_command_as_action = use_command_as_action
         self.features = normalize_features(self.config_data["features"])
         self.dataset_features = build_dataset_features(self.features)
         self.robot_type = robot_type or infer_robot_type(self.features)
@@ -570,6 +582,7 @@ class IncrementalConverter:
             self.config_data["data"][self.data_key],
             self.features,
             use_state_as_action=self.use_state_as_action,
+            use_command_as_action=self.use_command_as_action,
         )
         self.template = template
         self.feature_specs = build_feature_stream_specs(
@@ -605,6 +618,7 @@ class IncrementalConverter:
             data_key=self.data_key,
             output_layout=self.output_layout,
             use_state_as_action=self.use_state_as_action,
+            use_command_as_action=self.use_command_as_action,
             reset_state=reset_state,
         )
         self.dataset_manager = DatasetManager(
@@ -903,6 +917,7 @@ def main(args: argparse.Namespace) -> None:
         enable_anomaly_detection=not args.disable_anomaly_detection,
         output_layout=args.output_layout,
         use_state_as_action=args.use_state_as_action,
+        use_command_as_action=args.use_command_as_action,
     )
     converter.run()
 
@@ -984,7 +999,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--use-state-as-action",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Use NEDF state to populate LeRobot actions instead of NEDF action",
+    )
+    parser.add_argument(
+        "--use-command-as-action",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use NEDF command to populate LeRobot actions instead of NEDF action",
     )
     main(parser.parse_args())
