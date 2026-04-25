@@ -45,6 +45,7 @@ DEFAULT_CONFIG_PATH = Path("preprocess_data/configs/flexiv_tdk_test.yaml")
 DEFAULT_REPO_NAME = Path("flexiv/flexiv_tdk_test")
 REQUIRED_FEATURES = ("left_wrist_img", "state", "actions")
 DEFAULT_OUTPUT_PATH = Path("dataset_lerobot")
+DEFAULT_SOURCE_DIR = Path("dataset_nedf2")
 CONTROL_FLAG_FEATURE_NAME = "control_flag"
 EPISODE_DONE_MARKER_NAMES = (".done", ".down")
 EPISODE_DONE_MARKER_NAME = EPISODE_DONE_MARKER_NAMES[0]
@@ -95,6 +96,23 @@ def resolve_dataset_output_path(repo_id: Path, output_path: str | None) -> Path:
 
 def parse_episode_index(path: Path) -> int:
     return int(path.name.split("_", 1)[1])
+
+
+def select_data_template(config_data: dict[str, Any], data_key: str | None) -> tuple[str, dict[str, Any]]:
+    data_section = config_data.get("data")
+    if not isinstance(data_section, dict) or not data_section:
+        raise ValueError("Config must contain a non-empty 'data' section")
+
+    if data_key is not None:
+        if data_key not in data_section:
+            raise ValueError(f"data_key '{data_key}' not found in config")
+        return data_key, data_section[data_key]
+
+    if len(data_section) != 1:
+        raise ValueError("Config contains multiple data templates; please provide --data-key")
+
+    selected_key = next(iter(data_section))
+    return selected_key, data_section[selected_key]
 
 
 def normalize_features(features: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -578,11 +596,21 @@ def transform_lowdim_samples(samples: list[np.ndarray], spec: FeatureStreamSpec)
         return apply_feature_slice(samples[0], spec)
 
     if transform == "pose_wxyz_gripper_to_state":
-        result = convert_pose_sample_to_state(samples[0], None, "wxyz")
+        if len(samples) == 1:
+            result = convert_pose_sample_to_state(samples[0], None, "wxyz")
+        elif len(samples) == 2:
+            result = convert_pose_sample_to_state(samples[0], samples[1], "wxyz")
+        else:
+            raise ValueError(f"Transform '{transform}' expects [pose+gripper] or [pose, gripper]")
         return apply_feature_slice(result, spec)
 
     if transform == "pose_xyzw_gripper_to_state":
-        result = convert_pose_sample_to_state(samples[0], None, "xyzw")
+        if len(samples) == 1:
+            result = convert_pose_sample_to_state(samples[0], None, "xyzw")
+        elif len(samples) == 2:
+            result = convert_pose_sample_to_state(samples[0], samples[1], "xyzw")
+        else:
+            raise ValueError(f"Transform '{transform}' expects [pose+gripper] or [pose, gripper]")
         return apply_feature_slice(result, spec)
 
     if transform == "pose_wxyz_and_gripper_to_state":
@@ -1047,20 +1075,28 @@ def extract_episode_jobs(
     *,
     use_state_as_action: bool,
     use_command_as_action: bool,
+    data_key: str | None = None,
+    source_dir: Path | None = None,
 ) -> list[EpisodeJob]:
     data_section = config_data.get("data")
     if not isinstance(data_section, dict) or not data_section:
         raise ValueError("Config must contain a non-empty 'data' mapping")
 
+    template_items: list[tuple[str, dict[str, Any]]]
+    if data_key is not None or source_dir is not None:
+        template_items = [select_data_template(config_data, data_key)]
+    else:
+        template_items = list(data_section.items())
+
     jobs: list[EpisodeJob] = []
-    for dataset_root, template in data_section.items():
+    for dataset_root, template in template_items:
         prepared = prepare_template(
             template,
             features,
             use_state_as_action=use_state_as_action,
             use_command_as_action=use_command_as_action,
         )
-        dataset_path = Path(dataset_root)
+        dataset_path = source_dir if source_dir is not None else Path(dataset_root)
         episode_dirs = sorted(
             [path for path in dataset_path.glob("episode_*") if path.is_dir()],
             key=parse_episode_index,
@@ -1103,6 +1139,8 @@ class Converter:
         output_layout: str = DEFAULT_OUTPUT_LAYOUT,
         use_state_as_action: bool = False,
         use_command_as_action: bool = True,
+        data_key: str | None = None,
+        source_dir: Path | None = None,
     ):
         self.config = config
         self.repo_id = str(repo_id)
@@ -1118,6 +1156,8 @@ class Converter:
         self.output_layout = output_layout
         self.use_state_as_action = use_state_as_action
         self.use_command_as_action = use_command_as_action
+        self.data_key = data_key
+        self.source_dir = source_dir
         self.anomaly_detection_config = self.config.get("anomaly_detection", {})
 
     def process_episode(
@@ -1193,6 +1233,8 @@ class Converter:
             self.features,
             use_state_as_action=self.use_state_as_action,
             use_command_as_action=self.use_command_as_action,
+            data_key=self.data_key,
+            source_dir=self.source_dir,
         )
         if self.output_layout == OUTPUT_LAYOUT_MERGED:
             dataset = create_episode_dataset(
@@ -1259,6 +1301,7 @@ def main(args: argparse.Namespace) -> None:
     if output_path.exists():
         shutil.rmtree(output_path)
 
+    source_dir = Path(args.source_dir).expanduser() if args.source_dir is not None else None
     Converter(
         config=config_data,
         repo_id=str(args.repo_name),
@@ -1272,6 +1315,8 @@ def main(args: argparse.Namespace) -> None:
         output_layout=args.output_layout,
         use_state_as_action=args.use_state_as_action,
         use_command_as_action=args.use_command_as_action,
+        data_key=args.data_key,
+        source_dir=source_dir,
     ).run()
 
 
@@ -1293,6 +1338,12 @@ if __name__ == "__main__":
         default=DEFAULT_REPO_NAME,
         help="Dataset repo id under HF_LEROBOT_HOME when --output-path is not set",
     )
+    parser.add_argument(
+        "--source-dir",
+        type=str,
+        default=None,
+        help="Override the source directory containing episode_* folders",
+    )
     parser.add_argument("--output-path",
         type=str,
         default=DEFAULT_OUTPUT_PATH,
@@ -1304,6 +1355,7 @@ if __name__ == "__main__":
         default=DEFAULT_OUTPUT_LAYOUT,
         help="Write one dataset per episode or append all episodes into one dataset root",
     )
+    parser.add_argument("--data-key", type=str, default=None, help="Select one entry from config.data")
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Dataset FPS metadata")
     parser.add_argument(
         "--frame-downsample",
