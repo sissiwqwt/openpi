@@ -585,7 +585,7 @@ class HybridDataset(Dataset):
         self._offline_repo_id = offline_repo_id
         self._online_repo_id = online_repo_id
         self._action_horizon = action_horizon
-        self._action_sequence_keys = action_sequence_keys
+        self._action_sequence_keys = ("actions",)
         self._prompt_from_task = prompt_from_task
         self._rng = np.random.default_rng(seed)
 
