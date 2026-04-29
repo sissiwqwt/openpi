@@ -34,10 +34,10 @@ data:
         transform: pose_wxyz_and_gripper_to_state
       command:
         sources: [command, left_gripper]
-        transform: pose_xyzw_gripper_to_state
+        transform: pose_wxyz_and_gripper_to_state
       actions:
         source: action
-        transform: pose_xyzw_gripper_to_state
+        transform: pose_wxyz_gripper_to_state
       left_wrench:
         source: left_wrench
       control_flag:
