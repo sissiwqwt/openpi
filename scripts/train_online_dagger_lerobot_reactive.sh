@@ -2,9 +2,9 @@
 
 # Experiment configs
 USED_GPUS=1,2,3,4
-CONFIG_NAME=pi05_iPhoneSingle_towelv11_100_reactive
-EXP_NAME=towelv11_100_reactive_online_run1
-INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv11_100_reactive/towelv11_100_reactive_base_run1/29999/params"
+CONFIG_NAME=pi05_iPhoneSingle_towelv13_100_reactive
+EXP_NAME=towelv13_100_reactive_online_run1
+INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params"
 # assert is an existing directory
 if [ ! -d "${INIT_CHECKPOINT}" ]; then
     echo "INIT_CHECKPOINT is not an existing directory"
@@ -12,15 +12,15 @@ if [ ! -d "${INIT_CHECKPOINT}" ]; then
 fi
 
 # Data configs
-LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towelv11_100_online_local
-ONLINE_REPO_ID=flexiv/towelv11_100_online
+LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towelv13_100_online_local
+ONLINE_REPO_ID=flexiv/towelv13_100_online
 FETCH_INTERVAL=1
 ROBOT_TYPE=single_iphone_flexiv
 FPS=10
 TASK_DESCRIPTION="Fold the towel twice into a triangle."
 
 # Checkpoint configs
-CHECKPOINT_SAVE_INTERVAL=300
+CHECKPOINT_SAVE_INTERVAL=500
 
 # Adaptive sampling parameters
 WINDOW_SIZE=200
