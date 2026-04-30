@@ -591,9 +591,16 @@ class HybridDataset(Dataset):
 
         # Load offline dataset
         offline_meta = LeRobotDatasetMetadata(offline_repo_id)
+        offline_action_sequence_keys = tuple(key for key in action_sequence_keys if "wrench" not in key)
+        if not offline_action_sequence_keys:
+            offline_action_sequence_keys = ("actions",)
+        if offline_action_sequence_keys != tuple(action_sequence_keys):
+            logging.info("Skipping wrench sequence keys for offline hybrid dataset reads")
         self._offline_dataset = LeRobotDataset(
             offline_repo_id,
-            delta_timestamps={key: [t / offline_meta.fps for t in range(action_horizon)] for key in action_sequence_keys},
+            delta_timestamps={
+                key: [t / offline_meta.fps for t in range(action_horizon)] for key in offline_action_sequence_keys
+            },
         )
         self._offline_tasks = offline_meta.tasks if prompt_from_task else None
 
@@ -643,6 +650,12 @@ class HybridDataset(Dataset):
             "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
             "left_wrench": {"dtype": "float32", "shape": (6,), "names": ["force_torque"]},
         }
+
+    @staticmethod
+    def _drop_wrench_keys(item: dict) -> dict:
+        for key in ("left_wrench", "left_wrench_is_pad", "wrench", "wrench_is_pad"):
+            item.pop(key, None)
+        return item
 
     def append_episodes(self, episodes_data: list[dict[str, np.ndarray]], task: str = "") -> None:
         """
@@ -730,12 +743,14 @@ class HybridDataset(Dataset):
         idx = index.__index__()
         if idx < self.offline_len:
             item = self._offline_dataset[idx]
+            item = self._drop_wrench_keys(item)
         else:
             online_idx = idx - self.offline_len
             if online_idx < self.online_len:
                 item = self._online_dataset[online_idx]
             else:
                 item = self._offline_dataset[idx % self.offline_len]
+                item = self._drop_wrench_keys(item)
 
         if self._prompt_from_task and self._offline_tasks:
             item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
@@ -748,6 +763,7 @@ class HybridDataset(Dataset):
             item = self._online_dataset[idx % self.online_len]
         else:
             item = self._offline_dataset[idx % self.offline_len]
+            item = self._drop_wrench_keys(item)
 
         if self._prompt_from_task and self._offline_tasks:
             item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
