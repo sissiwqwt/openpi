@@ -983,6 +983,606 @@ class TrainConfig:
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
+        name="pi05_0429_split_many_boxes_add+0428+0429_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0429_split_boxes_0428+0429_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0429_split_lego_correct_0305_0417_0420_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0421_split_lego_correct_0305_0417_0420_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0429_split_boxes_0428+0429_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0429_split_boxes_0428+0429_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0428_split_many_lego_inout_add0305_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0305_lego_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0428_split_lego_add_0427+0424_ck50_9w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0428_split_lego_add_0427+0424_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0427_split_lego_0427+0424_ck50_9w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0427_split_lego_0427+0424_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0427_split_lego_0427+0424_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0427_split_lego_0427+0424_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0423_split_boxes_0421+0422+0423_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0423_split_boxes_0421+0422+0423_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0421_split_many_boxes_ck50_40",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0421_split_many_boxes_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0422_split_box_0421_0422_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0422_split_box_0421_0422_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+
+    TrainConfig(
+        name="pi05_0421_split_lego_correct_0305_0417_0420_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0421_split_lego_correct_0305_0417_0420_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0421_split_decomposed_boxes_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0421_split_decomposed_boxes_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0416_split_many_lego_inout_ck50_40w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0416_split_many_lego_inout_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0420_split_lego_0417_0305_0420_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0420_split_lego_muti_angle_recover_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0305_lego_chunk50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0305_lego_chunk50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0417_split_lego_0417_0305_original_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0417_split_lego_recover_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0417_split_lego_0417_0305_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0417_split_lego_recover_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0416_split_lego_combine_ck50_reset_action_head_9w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0413_split_lego_combine_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0416_split_lego_combine_ck50_reset_action_head_6w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0413_split_lego_combine_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0305_lego_ck50_retry",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0305_lego_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0413_split_lego_combine_ck50_10w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0413_split_lego_combine_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0408_split_interp_tossing_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0408_split_interp_tossing_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0408_split_tossing_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0408_split_tossing_ck50",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0413_split_lego_combine_ck50",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0413_split_lego_combine_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0408_split_many_lego_ck50_40w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0408_split_many_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0408_split_many_lego_ck50_30w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0408_split_many_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
+        name="pi05_0408_split_many_lego_ck50_18w",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
+        data=LeRobotAsyncBiFlexivDataConfig(
+            repo_id="flexiv/0408_split_many_lego_ck50_train",  # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=30000,  # 每10000步永久保留checkpoint
+    ),
+    TrainConfig(
         name="pi05_0323_box_state_ck50_retry",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, async_action_horizon=1),
         data=LeRobotAsyncBiTransformedFlexivDataConfig(
