@@ -941,6 +941,8 @@ class OnlineDaggerTrainConfig:
     features: dict | None = None
     # If true, will use wrench in online dataset
     online_use_wrench: bool = False
+    # If true, only keep online chunks whose control_flag sequence is entirely -1.
+    online_require_control_flag_one: bool = False
     # zarr configs
     use_absolute_action: bool = True
     action_type: str = "left_arm_6DOF_gripper_width"
@@ -991,6 +993,7 @@ _CONFIGS = [
         copy_reactive_from_action_expert=True,
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+        keep_period=1000,
         fsdp_devices=2,
     ),
         TrainConfig(
