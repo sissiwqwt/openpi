@@ -380,7 +380,7 @@ class Policy(BasePolicy):
         next_step = min(current_step + k, action_horizon)
         step_size = next_step - current_step
         if current_step >= action_horizon:
-            return {"actions": None, "sequence_id": sequence_id, "current_step": current_step}
+            return {"actions": None, "sequence_id": sequence_id, "next_step": current_step}
 
         obs = dict(obs)
         if wrench is not None:
@@ -399,8 +399,22 @@ class Policy(BasePolicy):
             dt=dt,
             kv_cache=kv_cache,
         )
-        outputs = {"actions": np.asarray(actions[0, ...]), "sequence_id": sequence_id, "current_step": next_step}
-        outputs["actions"] = outputs["actions"][next_step - step_size : next_step, :]
+        outputs = {
+                "state": inputs["state"],
+                "actions": actions
+        }
+        if self._is_pytorch_model:
+            outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
+        else:
+            outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
+
+        outputs = self._output_transform(outputs)
+        outputs["sequence_id"] = sequence_id
+        outputs["next_step"] = next_step
+        outputs["actions"] = outputs["actions"][current_step : next_step, :]
+        last_action = np.array([outputs["actions"][-1]])
+        for _ in range(action_horizon - step_size):
+            outputs["actions"] = np.concatenate([outputs["actions"], last_action], axis=0)
         return outputs
 
     def _plot_three_trajectory_comparison(
