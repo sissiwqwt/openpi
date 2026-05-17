@@ -86,6 +86,7 @@ def maybe_copy_reactive_expert_params(
 ) -> training_utils.TrainState:
     """Optionally copy action expert (_1) params to reactive expert (_2)."""
     if not enabled:
+        print('=====================Not copy reactive head params from the original one!===========================')
         return state
 
     def _clone_value(value: Any) -> Any:
