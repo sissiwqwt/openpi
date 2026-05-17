@@ -21,6 +21,12 @@ from openpi.training.online_data_fetcher import AdaptiveSampler
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+CONTROL_FLAG_FEATURE_NAME = "control_flag"
+CONTROL_FLAG_FEATURE_SPEC = {
+    "dtype": "float32",
+    "shape": (1,),
+    "names": [CONTROL_FLAG_FEATURE_NAME],
+}
 
 
 class Dataset(Protocol[T_co]):
@@ -580,6 +586,7 @@ class HybridDataset(Dataset):
         robot_type: str = "single_iphone_flexiv",
         fps: int = 10,
         features: dict | None = None,
+        online_require_control_flag_one: bool = False,
         seed: int = 0,
     ):
         self._offline_repo_id = offline_repo_id
@@ -607,9 +614,14 @@ class HybridDataset(Dataset):
         # Store features from offline dataset or use provided features
         if features is None:
             features = self._get_features_from_offline_dataset()
+        if online_require_control_flag_one and CONTROL_FLAG_FEATURE_NAME not in features:
+            features = dict(features)
+            features[CONTROL_FLAG_FEATURE_NAME] = dict(CONTROL_FLAG_FEATURE_SPEC)
         self._features = features
         self._robot_type = robot_type
         self._fps = fps
+        self._online_require_control_flag_one = online_require_control_flag_one
+        self._valid_online_indices: list[int] = []
 
         # Build delta_timestamps for online dataset (same as offline)
         self._delta_timestamps = {key: [t / fps for t in range(action_horizon)] for key in online_action_sequence_keys}
@@ -695,6 +707,7 @@ class HybridDataset(Dataset):
         self._online_dataset.episode_data_index = get_episode_data_index(
             self._online_dataset.meta.episodes, self._online_dataset.episodes
         )
+        self._refresh_valid_online_indices()
 
         logging.info(f"Online dataset updated: {self._online_episodes_count} episodes, {len(self._online_dataset)} samples")
 
@@ -708,10 +721,14 @@ class HybridDataset(Dataset):
         """
         array = np.asarray(value)
         feature = self._features.get(feature_name, {})
+        expected_shape = tuple(feature.get("shape", ()))
+        if expected_shape and feature.get("dtype") not in {"image", "video"}:
+            if array.shape != expected_shape and array.size == int(np.prod(expected_shape)):
+                return np.asarray(array, dtype=array.dtype).reshape(expected_shape)
+
         if feature.get("dtype") not in {"image", "video"} or array.ndim != 3:
             return array
 
-        expected_shape = tuple(feature.get("shape", ()))
         feature_names = tuple(feature.get("names", ()))
         if len(expected_shape) != 3 or len(feature_names) != 3:
             return array
@@ -727,13 +744,55 @@ class HybridDataset(Dataset):
 
         return array
 
+    def _online_item_has_valid_control_flag_chunk(self, item: dict) -> bool:
+        if not self._online_require_control_flag_one:
+            return True
+        control_flag = item.get(CONTROL_FLAG_FEATURE_NAME)
+        if control_flag is None:
+            return False
+
+        values = np.asarray(control_flag, dtype=np.float32).reshape(-1)
+        return bool(values.size > 0 and np.all(np.isclose(values, -1.0)))
+
+    def _refresh_valid_online_indices(self) -> None:
+        if not self._online_require_control_flag_one:
+            self._valid_online_indices = list(range(len(self._online_dataset)))
+            return
+
+        valid_indices = []
+        for idx in range(len(self._online_dataset)):
+            item = self._online_dataset[idx]
+            if self._online_item_has_valid_control_flag_chunk(item):
+                valid_indices.append(idx)
+        self._valid_online_indices = valid_indices
+        logging.info(
+            "Online control_flag filter kept %d/%d chunks with control_flag==-1",
+            len(self._valid_online_indices),
+            len(self._online_dataset),
+        )
+
+    @staticmethod
+    def _drop_control_flag_key(item: dict) -> dict:
+        item.pop(CONTROL_FLAG_FEATURE_NAME, None)
+        return item
+
+    def _get_filtered_online_item(self, idx: int) -> dict:
+        if self.online_len == 0:
+            raise IndexError("Online dataset is empty.")
+
+        if not self._online_require_control_flag_one:
+            return self._online_dataset[idx % self.online_len]
+
+        actual_idx = self._valid_online_indices[idx % self.online_len]
+        return self._drop_control_flag_key(self._online_dataset[actual_idx])
+
     @property
     def offline_len(self) -> int:
         return len(self._offline_dataset)
 
     @property
     def online_len(self) -> int:
-        return len(self._online_dataset)
+        return len(self._valid_online_indices) if self._online_require_control_flag_one else len(self._online_dataset)
 
     def __len__(self) -> int:
         return self.offline_len + self.online_len
@@ -747,7 +806,7 @@ class HybridDataset(Dataset):
         else:
             online_idx = idx - self.offline_len
             if online_idx < self.online_len:
-                item = self._online_dataset[online_idx]
+                item = self._get_filtered_online_item(online_idx)
             else:
                 item = self._offline_dataset[idx % self.offline_len]
                 item = self._drop_wrench_keys(item)
@@ -760,7 +819,7 @@ class HybridDataset(Dataset):
     def get_item_by_source(self, is_online: bool, idx: int) -> dict:
         """Get item from specific source (online or offline)."""
         if is_online and self.online_len > 0:
-            item = self._online_dataset[idx % self.online_len]
+            item = self._get_filtered_online_item(idx)
         else:
             item = self._offline_dataset[idx % self.offline_len]
             item = self._drop_wrench_keys(item)
@@ -935,6 +994,7 @@ def create_hybrid_data_loader(
     robot_type: str = "single_iphone_flexiv",
     fps: int = 10,
     features: dict | None = None,
+    online_require_control_flag_one: bool = False,
 ) -> HybridDataLoaderImpl:
     """
     Create a hybrid data loader for online DAgger training.
@@ -961,12 +1021,18 @@ def create_hybrid_data_loader(
     )
 
     # Create hybrid dataset
+    online_action_sequence_keys = ["actions"]
+    if config.online_use_wrench:
+        online_action_sequence_keys.append("left_wrench")
+    if online_require_control_flag_one:
+        online_action_sequence_keys.append(CONTROL_FLAG_FEATURE_NAME)
+
     dataset = HybridDataset(
         offline_repo_id=data_config.repo_id,
         online_repo_id=online_repo_id,
         action_horizon=action_horizon,
         action_sequence_keys=data_config.action_sequence_keys,
-        online_action_sequence_keys=("actions", "left_wrench") if config.online_use_wrench else ("actions",),
+        online_action_sequence_keys=tuple(online_action_sequence_keys),
         prompt_from_task=data_config.prompt_from_task,
         window_size=window_size,
         boost_factor=boost_factor,
@@ -976,6 +1042,7 @@ def create_hybrid_data_loader(
         robot_type=robot_type,
         fps=fps,
         features=features,
+        online_require_control_flag_one=online_require_control_flag_one,
         seed=config.seed,
     )
 
