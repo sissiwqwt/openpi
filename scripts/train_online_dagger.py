@@ -43,6 +43,18 @@ from openpi.training.online_data_fetcher import OnlineDataFetcher
 from openpi.training.checkpoint_sync import CheckpointSyncServer
 from train import maybe_copy_reactive_expert_params
 
+# import debugpy
+# debugpy.listen(('127.0.0.1',56788))
+# print('debugpy waiting to connect')
+# debugpy.wait_for_client()
+
+CONTROL_FLAG_FEATURE_NAME = "control_flag"
+CONTROL_FLAG_FEATURE_SPEC = {
+    "dtype": "float32",
+    "shape": (1,),
+    "names": [CONTROL_FLAG_FEATURE_NAME],
+}
+
 
 def init_logging():
     """Custom logging format for better readability."""
@@ -325,6 +337,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
         robot_type=online_config.robot_type,
         fps=online_config.fps,
         features=online_config.features,
+        online_require_control_flag_one=online_config.online_require_control_flag_one,
     )
     data_iter = iter(data_loader)
     batch_with_flags = next(data_iter)
@@ -365,6 +378,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
         gripper_width_bias=online_config.gripper_width_bias,
         gripper_width_scale=online_config.gripper_width_scale,
     )
+    if online_config.online_require_control_flag_one:
+        data_fetcher.features.setdefault(CONTROL_FLAG_FEATURE_NAME, dict(CONTROL_FLAG_FEATURE_SPEC))
+        logging.info("Online DAgger control_flag filter enabled: only online chunks with control_flag==1 are used")
 
     # Initialize checkpoint sync server (if configured)
     checkpoint_sync = None
