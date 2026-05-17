@@ -970,6 +970,32 @@ class OnlineDaggerTrainConfig:
 
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_iPhoneSingle_coffee_insertion_v1_100_reactive", # change config name here
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
+        reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
+        ), # change chunk size here
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/coffee_insertion_v1_100", # change dataset name here
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        copy_reactive_from_action_expert=True,
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=30_000,
+        keep_period=1000,
+        fsdp_devices=2,
+    ),
         TrainConfig(
         name="pi05_iPhoneSingle_book_insertion_v3_100_reactive", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
