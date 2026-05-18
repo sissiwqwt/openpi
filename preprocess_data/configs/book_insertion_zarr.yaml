@@ -1,5 +1,5 @@
 data:
-  - "/mnt/data/users/wendi/openpi/data/book_insertion_v1/replay_buffer.zarr"
+  - "/home/wendi/Desktop/openpi/data/book_insertion_v3/replay_buffer.zarr"
 task:
   - "Insert the book into the shelf."
 features:

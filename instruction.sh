@@ -1,0 +1,3 @@
+python preprocess_data/iphone_zarr_to_lerobot.py preprocess_data/configs/towelv10_zarr.yaml flexiv/towel_v13_100
+python scripts/compute_norm_stats.py --config-name pi05_iPhoneSingle_towelv13_100_reactive
+python scripts/train.py pi05_iPhoneSingle_towelv13_100_reactive --exp-name=towelv13_100_reactive_online_run1 --overwrite

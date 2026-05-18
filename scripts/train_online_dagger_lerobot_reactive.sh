@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 
 # Experiment configs
-USED_GPUS=1,2,3,4
+USED_GPUS=0,1,2,3,4,5,6,7
 CONFIG_NAME=pi05_iPhoneSingle_towelv13_100_reactive
 EXP_NAME=towelv13_100_reactive_online_run1
 INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params"
+# CONFIG_NAME=pi05_iPhoneSingle_book_insertion_v3_100_reactive
+# EXP_NAME=book_insertion_v3_100_reactive_online_run3
+# INIT_CHECKPOINT="/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_book_insertion_v3_100_reactive/book_insertion_v3_100_reactive_online_run3/6000/params"
 # assert is an existing directory
 if [ ! -d "${INIT_CHECKPOINT}" ]; then
     echo "INIT_CHECKPOINT is not an existing directory"
@@ -12,15 +15,18 @@ if [ ! -d "${INIT_CHECKPOINT}" ]; then
 fi
 
 # Data configs
-LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towelv13_100_online_local
-ONLINE_REPO_ID=flexiv/towelv13_100_online
+LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/towel_v13_100_online_local
+ONLINE_REPO_ID=flexiv/towel_v13_100_online
+# LOCAL_LEROBOT_DATA_ROOT=/home/wendi/.cache/huggingface/lerobot/flexiv/book_insertion_v3_100_online_local
+# ONLINE_REPO_ID=flexiv/book_insertion_v3_100_online
 FETCH_INTERVAL=1
 ROBOT_TYPE=single_iphone_flexiv
 FPS=10
 TASK_DESCRIPTION="Fold the towel twice into a triangle."
+# TASK_DESCRIPTION="Insert the book into the shelf."
 
 # Checkpoint configs
-CHECKPOINT_SAVE_INTERVAL=500
+CHECKPOINT_SAVE_INTERVAL=1000
 
 # Adaptive sampling parameters
 WINDOW_SIZE=200
@@ -54,6 +60,7 @@ python scripts/train_online_dagger.py \
     --fps "${FPS}" \
     --task-description "${TASK_DESCRIPTION}" \
     --online-use-wrench \
+    --online-require-control-flag-one \
     \
     `# === Checkpoint configs ===` \
     --save-interval "${CHECKPOINT_SAVE_INTERVAL}" \
