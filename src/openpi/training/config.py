@@ -429,7 +429,8 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        include_wrench = self.use_wrench
+        include_wrench = self.use_wrench or getattr(model_config, "reactive_in_use", False)
+        # include_wrench = self.use_wrench
 
         repack_structure = {
             "observation/state": "state",
