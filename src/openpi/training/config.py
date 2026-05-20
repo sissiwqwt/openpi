@@ -21,6 +21,7 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.bimanual_flexiv_policy as bimanual_flexiv_policy
 import openpi.policies.async_biflexiv_policy as async_biflexiv_policy
 import openpi.policies.umi2_policy as umi2_policy
+import openpi.policies.async_biflexiv_UMI3_policy as async_biflexiv_UMI3_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
@@ -351,6 +352,45 @@ class LeRobotUMI2SingleDataConfig(DataConfigFactory):
             action_sequence_keys=["action"]
         )
 
+@dataclasses.dataclass(frozen=True)
+class LeRobotAsyncBiFlexivUMI3DataConfig(DataConfigFactory):
+
+    extra_delta_transform: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/left_wrist_image": "observation.images.wrist_image_1",
+                        "observation/right_wrist_image": "observation.images.wrist_image_2",
+                        "observation/base_image": "observation.images.image",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[async_biflexiv_UMI3_policy.AsyncBiFlexivUMI3Inputs(model_type=model_config.model_type)],
+            outputs=[async_biflexiv_UMI3_policy.AsyncBiFlexivUMI3Outputs()],
+        )
+        model_transforms = ModelTransformFactory()(model_config)
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.Umi3ZeroStateAndRealRelativeActions(delta_action_mask)], # Use UmiZeroStateAndRealRelativeActions to convert state and actions to zero state and real relative actions space
+                outputs=[_transforms.UmiIdentityActions(delta_action_mask)], # Use UmiAbsoluteActions to convert delta state and actions space to absolute state and actions space
+            )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=["action"]
+        )
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotUMI2SingleDataConfig(DataConfigFactory):
@@ -982,6 +1022,28 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_0518_cup_ck16",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16, discrete_state_input=False),
+        data=LeRobotAsyncBiFlexivUMI3DataConfig(
+            repo_id="flexiv/0518_cup", # change name here
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=60_000,
+        keep_period=50000,    # 每10000步永久保留checkpoint
+    ),
     TrainConfig(
         name="pi05_0429_split_many_boxes_add+0428+0429_ck50",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=False, async_action_horizon=1),
