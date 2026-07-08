@@ -34,6 +34,7 @@ import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 import openpi.training.dsl_pose_utils as dsl
 import openpi.policies.jaka_policy as jaka_policy
+import openpi.policies.umi_dual_arm_policy as umi_dual_arm_policy
 
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
@@ -1020,8 +1021,334 @@ class TrainConfig:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
+
+@dataclasses.dataclass(frozen=True)
+class UmiDualArmDataConfig(DataConfigFactory):
+    """Config for a dual-arm dataset with UMI-style relative quaternion actions.
+
+    Task-agnostic (the earphone dataset is just one example). The dataset is the
+    *raw* LeRobot dual-arm dataset; no offline conversion is performed. It
+    stores ABSOLUTE 23-dim state/action vectors (per arm: pos3 + quat_wxyz4 +
+    grip1, plus a 7-dim ego pose that is dropped). ``UmiDualArmInputs`` slices
+    the 23-dim vectors to 16-dim poses (per arm: pos3 + quat_wxyz4 + grip1; the
+    quaternion is kept, not converted to 6D) and converts each action chunk into
+    a UMI relative trajectory in SE(3) at load time, so pi0's built-in linear
+    ``DeltaActions`` is intentionally NOT applied.
+    """
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Remap the raw LeRobot dataset keys to the keys ``UmiDualArmInputs``
+        # reads. The head camera (``observation.images.image``) is intentionally
+        # omitted from the repack so it never reaches the transform.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "left_wrist_image": "observation.images.wrist_image_1",
+                        "right_wrist_image": "observation.images.wrist_image_2",
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        # Inputs handle the 23->20 slicing AND the UMI relativization in SE(3);
+        # outputs invert the relativization at inference. NOTE: we deliberately
+        # do NOT push DeltaActions/AbsoluteActions here -- the relative
+        # trajectory is already produced by UmiDualArmInputs.
+        data_transforms = _transforms.Group(
+            inputs=[umi_dual_arm_policy.UmiDualArmInputs(model_type=model_config.model_type)],
+            outputs=[umi_dual_arm_policy.UmiDualArmOutputs()],
+        )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            # The raw LeRobot dataset stores the action sequence under ``action``
+            # (singular). Override the default ``("actions",)``.
+            action_sequence_keys=("action",),
+        )
+
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
+    #
+    # Dual-arm dataset (UMI-style relative quaternion end-effector actions): full
+    # fine-tuning of pi0 base, two wrist cameras only (no head cam/ego).
+    # Reads the raw LeRobot dataset directly -- 23->16-dim slicing and the
+    # UMI relativization both happen at the transform layer. Task-agnostic;
+    # the earphone dataset is just one example.
+    #
+    TrainConfig(
+        name="pi0_umi_dual_arm",
+        # Full fine-tuning of the pi0 base model.
+        model=pi0_config.Pi0Config(),
+        data=UmiDualArmDataConfig(
+            # Direct path to the earphone dataset (316 episodes, 199k frames).
+            repo_id="/home/it002338/Junlin_lv/pi0/earphone_0620_316episodes",
+            # Keep norm stats organized under a short asset_id instead of the full path.
+            assets=AssetsConfig(asset_id="earphone_0620"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Template for fine-tuning on ANOTHER dual-arm dataset of the SAME format
+    # (LeRobot v2.1, 23-dim state/action, wrist_image_1 / wrist_image_2 videos).
+    # To use a new dataset, only change ``repo_id`` (absolute path to the dataset)
+    # and ``asset_id`` (a short unique label for its norm stats), then run:
+    #   uv run scripts/compute_norm_stats.py --config-name pi0_umi_dual_arm_v2
+    #   uv run scripts/train.py pi0_umi_dual_arm_v2 --exp-name=... --fsdp-devices=4
+    # If the new dataset has a DIFFERENT layout (state dims, camera keys, arm
+    # count, prompt language), the transforms in
+    # src/openpi/policies/umi_dual_arm_policy.py must be edited as well.
+    #
+    TrainConfig(
+        name="pi0_umi_dual_arm_v2",
+        model=pi0_config.Pi0Config(),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            # The giftbox_0621_1758 run stores norm stats under this label.
+            assets=AssetsConfig(asset_id="giftbox_0621_1758"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant of pi0_umi_dual_arm_v2: identical dataset/transform layout
+    # (LeRobot v2.1, 23-dim state/action, wrist_image_1 / wrist_image_2), but the
+    # model is Pi0Config(pi05=True) (discrete state input + adaRMSNorm timestep).
+    # Used by the pi05_umi_dual_arm_v2 training run (checkpoints under
+    # nm_pi0_finetune/.../pi05_umi_dual_arm_v2/run1/<step>); norm stats are stored
+    # under asset_id="giftbox_0621_1758".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_v2",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            # run1/25000 stores norm stats under this label.
+            assets=AssetsConfig(asset_id="giftbox_761_qc_accept"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant used by the pi05_umi_dual_arm_quat_allaxis_teleo_gripbug run
+    # (checkpoint dir .../pi05_umi_dual_arm_quat_allaxis_teleo_gripbug/<step>).
+    # Same dataset/transform layout as pi05_umi_dual_arm_v2 (LeRobot v2.1, 23-dim
+    # state/action -> 16-dim two-arm quaternion pose), but the norm stats live
+    # under asset_id="giftbox_R1_761episodes_qc_accept_R1_1" (matches the folder
+    # name in the checkpoint's assets/ dir).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_quat_allaxis",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_R1_761episodes_qc_accept_R1_1"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the giftbox "recovery mix" (qc) run. Same dataset/transform
+    # layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim two-arm pose), only the
+    # norm-stats asset_id differs: the checkpoint stores them under
+    # assets/giftbox_recovery_mix (dir /home/syb/openpi_ckpt/pi05_giftbox_recovery_mix_qc).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_recovery_mix",
+        # pi05 model, but trained with discrete_state_input=False (continuous state in
+        # the suffix, like pi0), so it must be set explicitly here — otherwise it
+        # defaults to True for pi05 and the state pathway would mismatch the checkpoint.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_recovery_mix"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the giftbox "0628 1912 episodes" (qc accept) run. Same
+    # dataset/transform layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim
+    # two-arm pose), only the norm-stats asset_id differs: the checkpoint stores
+    # them under assets/giftbox_0628_1912episodes_qc_accept
+    # (dir /home/syb/openpi_ckpt/pi05_giftbox_0628_1912episodes_qc_accept).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_giftbox_0628",
+        # pi05 model, but trained with discrete_state_input=False (continuous state in
+        # the suffix, like pi0), so it must be set explicitly here — otherwise it
+        # defaults to True for pi05 and the state pathway would mismatch the checkpoint.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_0628_1912episodes_qc_accept"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the giftbox "0628 1912 episodes" (qc accept) run, full
+    # fine-tuned WITH discrete state input (wDSI). Same dataset/transform layout and
+    # norm-stats asset_id as pi05_umi_dual_arm_giftbox_0628, but the model keeps the
+    # pi05 default discrete_state_input=True (absolute state fed via the discrete
+    # state pathway). Checkpoint dir
+    # /home/syb/openpi_ckpt/pi05_giftbox_0628_1912episodes_qc_accept_wDSI.
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_giftbox_0628_wDSI",
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=True),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_0628_1912episodes_qc_accept"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "chip rrp 0701" (qc accept) run. Same dataset/transform
+    # layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim two-arm pose, 16-dim
+    # actions), only the norm-stats asset_id differs: the checkpoint stores them
+    # under assets/chip_rrp_0701_1318episodes_qc_accept
+    # (dir /home/syb/openpi_ckpt/pi05_chip_rrp_0701_1318episodes_qc_accept).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_chip_rrp_0701",
+        # pi05 model, but trained with discrete_state_input=False (continuous state in
+        # the suffix, like pi0) and the real absolute state (mask_state=False), so it
+        # must be set explicitly here — otherwise it defaults to True for pi05 and the
+        # state pathway would mismatch the checkpoint.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="chip_rrp_0701_1318episodes_qc_accept"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "whitebox close lid 0707" run. Same dataset/transform
+    # layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim two-arm pose, 16-dim
+    # actions), only the norm-stats asset_id differs: the checkpoint stores them
+    # under assets/whitebox_closelid_0707_1666episodes
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_whitebox_closelid_0707_1666episodes).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_whitebox_closelid_0707",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="whitebox_closelid_0707_1666episodes"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the giftbox "0703 2566 episodes random" (qc accept) run. Same
+    # dataset/transform layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim two-arm
+    # pose, 16-dim actions), only the norm-stats asset_id differs: the checkpoint
+    # stores them under assets/giftbox_0703_2566episodes_random_qc_accept
+    # (dir /home/syb/openpi_ckpt/pi05_giftbox_0703_2566episodes_random_qc_accept).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_giftbox_0703",
+        # pi05 model, but trained with discrete_state_input=False (continuous state in
+        # the suffix, like pi0) and the real absolute state (mask_state=False), so it
+        # must be set explicitly here — otherwise it defaults to True for pi05 and the
+        # state pathway would mismatch the checkpoint.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_0703_2566episodes_random_qc_accept"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the giftbox "zdworkordie 0706 2470 episodes" run. Same
+    # dataset/transform layout as pi05_umi_dual_arm_giftbox_0703 (LeRobot v2.1 -> 16-dim
+    # two-arm pose, 16-dim actions); only the norm-stats asset_id differs: the checkpoint
+    # stores them under assets/giftbox_zdworkordie_0706_2470episodes
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_giftbox_zdworkordie_0706_2470episodes).
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_giftbox_zdworkordie_0706",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="giftbox_zdworkordie_0706_2470episodes"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
     TrainConfig(
         name="pi05_0518_cup_ck16",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=16, discrete_state_input=False),
