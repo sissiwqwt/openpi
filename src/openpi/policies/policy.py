@@ -153,7 +153,42 @@ class Policy(BasePolicy):
 
         # Prepare prefix_actions if time_base is provided and we have previous actions
         prefix_actions: Optional[np.ndarray] = None
-        if use_rtc and self._prev_actions is not None:
+        # UMI dual-arm pipeline uses a flat "state" key and 16-dim ABSOLUTE
+        # (pos3+quat4+grip1)x2 prev_actions, unlike the async_biflexiv path (14-dim
+        # pos+rpy relative + "observation/state"). Its prev_actions are already
+        # absolute, so we skip the pos+rpy de-relativization and feed the absolute
+        # prefix straight through the input transform, which relativizes it to the
+        # current state and normalizes exactly like training.
+        _umi_rtc = (
+            use_rtc
+            and self._prev_actions is not None
+            and "observation/state" not in obs
+            and "state" in obs
+        )
+        if _umi_rtc:
+            prefix_actions = np.asarray(self._prev_actions, dtype=np.float64)
+            if prefix_actions.ndim == 1:
+                prefix_actions = prefix_actions[None, ...]
+            if prefix_actions.ndim == 3:
+                prefix_actions = prefix_actions[0]
+            rtc_inputs = jax.tree.map(lambda x: x, obs)
+            # UmiDualArmInputs expects RAW-width actions (the 7 ego dims are dropped
+            # by _raw23_to_pose16); pad the 16-dim absolute prefix up to the raw state
+            # width with zeros so the input transform can slice it back to 16 dims.
+            raw_dim = int(np.asarray(rtc_inputs["state"]).shape[-1])
+            pad_dim = raw_dim - prefix_actions.shape[-1]
+            if pad_dim > 0:
+                prefix_actions = np.concatenate(
+                    [prefix_actions, np.zeros((prefix_actions.shape[0], pad_dim), dtype=prefix_actions.dtype)],
+                    axis=-1,
+                )
+            rtc_inputs["actions"] = prefix_actions
+            rtc_inputs = self._input_transform(rtc_inputs)
+            prefix_actions = np.asarray(rtc_inputs["actions"])
+            if prefix_actions.ndim == 3:
+                prefix_actions = prefix_actions[0]
+            prefix_actions = self._shift_prefix_actions(prefix_actions, time_base)
+        elif use_rtc and self._prev_actions is not None:
             prefix_actions = np.asarray(self._prev_actions)
             if prefix_actions.ndim == 1:
                 prefix_actions = prefix_actions[None, ...]
@@ -285,8 +320,30 @@ class Policy(BasePolicy):
             "infer_ms": model_time * 1000,
         }
         if use_rtc and prefix_actions is not None and time_base != 0:
-            outputs2 = self._output_transform(outputs2)
-            outputs["prefix_actions"] = outputs2["actions"]
+            # Optional debug-only prefix trajectory (not consumed downstream; the
+            # plotting below is disabled). Unlike `outputs`, `outputs2` was never
+            # de-batched, so its state is still batched (1, D) while its actions are
+            # already 2D. Feeding a batched state into the output transform makes the
+            # per-arm base pose keep a leading axis and broadcast against the (T,4,4)
+            # action mats (e.g. UmiDualArmOutputs -> (1, T, 3, 3), which scipy rejects).
+            # De-batch here, and never let this non-essential step crash real inference.
+            try:
+                state2 = outputs2["state"]
+                if hasattr(state2, "detach"):
+                    state2 = state2.detach().cpu()
+                state2 = np.asarray(state2)
+                if state2.ndim >= 2:
+                    state2 = state2[0]
+                acts2 = outputs2["actions"]
+                if hasattr(acts2, "detach"):
+                    acts2 = acts2.detach().cpu()
+                acts2 = np.asarray(acts2)
+                if acts2.ndim == 3:
+                    acts2 = acts2[0]
+                outputs2 = self._output_transform({"state": state2, "actions": acts2})
+                outputs["prefix_actions"] = outputs2["actions"]
+            except Exception:
+                pass
         # Plot comparison if use_rtc is True
         # if use_rtc and prefix_actions is not None and time_base != 0:
         #     # Fire-and-forget plotting to avoid blocking inference

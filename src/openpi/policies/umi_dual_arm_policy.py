@@ -127,32 +127,14 @@ def _relativize_actions(state: np.ndarray, actions: np.ndarray) -> np.ndarray:
 def _absolutize_actions(state: np.ndarray, rel_actions: np.ndarray) -> np.ndarray:
     """Inverse of :func:`_relativize_actions` (inference path)."""
     out = np.empty_like(rel_actions)
-    _LEFT_T_V2_V3 = np.array(
-    [
-        [0.99934768, -0.02840195, -0.02230565, -0.00566955],
-        [0.03335009, 0.48882082, 0.87174651, 0.05650836],
-        [-0.01385583, -0.87192175, 0.48944916, -0.03124357],
-        [0.0, 0.0, 0.0, 1.0],
-    ],
-    dtype=np.float64,
-    )
-    _LEFT_T_V3_V2 = np.array(
-        [
-            [0.99934768, 0.03335009, -0.01385583, 0.00334839],
-            [-0.02840195, 0.48882082, -0.87192175, -0.05502544],
-            [-0.02230565, 0.87174651, 0.48944916, -0.03409529],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
-    )
+
     for a in range(N_ARMS):
         sl = slice(a * ARM_DIM, (a + 1) * ARM_DIM)
         block = rel_actions[:, sl]
         base = _pose8_to_mat(state[sl])  # (4,4)
         rel = _pose8_to_mat(block)  # (T,4,4); grip column ignored by _pose8_to_mat
         if a == 0:
-            absm = (base @ _LEFT_T_V3_V2)[None] @ rel @ _LEFT_T_V2_V3
-            # absm = base[None] @ rel
+            absm = base[None] @ rel
         else:
             absm = base[None] @ rel
         out[:, sl] = np.concatenate(
@@ -238,4 +220,17 @@ class UmiDualArmOutputs(transforms.DataTransformFn):
         # print("====================================")
         state = np.asarray(data["state"], dtype=np.float64)[:STATE_DIM]
         rel = np.asarray(data["actions"], dtype=np.float64)[:, :STATE_DIM]
+
+        # Print the left-arm predicted raw relative-action rotation magnitude
+        # (axis-angle, in degrees) for each pose in the predicted chunk.
+        # left_rel_quat_wxyz = rel[:, _QUAT_WXYZ]  # (T, 4) left arm = block 0
+        # left_rel_quat_xyzw = np.concatenate(
+        #     [left_rel_quat_wxyz[..., 1:4], left_rel_quat_wxyz[..., 0:1]], axis=-1
+        # )
+        # left_rel_quat_xyzw = left_rel_quat_xyzw / np.linalg.norm(
+        #     left_rel_quat_xyzw, axis=-1, keepdims=True
+        # )
+        # left_rel_angles_deg = Rotation.from_quat(left_rel_quat_xyzw).magnitude() * 180.0 / np.pi
+        # print(f"[UmiDualArm] left raw_relative_action rotation angle (deg): {left_rel_angles_deg}")
+
         return {"actions": _absolutize_actions(state, rel).astype(np.float32)}

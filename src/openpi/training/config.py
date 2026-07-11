@@ -1274,6 +1274,57 @@ _CONFIGS = [
         num_train_steps=30_000,
     ),
     #
+    # Pi0.5 variant for the "chip 0709 mixed-task" run. Same dataset/transform layout
+    # as pi05_umi_dual_arm_chip_rrp_0701 (LeRobot v2.1 -> 16-dim two-arm pose, 16-dim
+    # actions); only the norm-stats asset_id differs: the checkpoint stores them under
+    # assets/chip_0709_mix
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_chip_0709_mix).
+    # Mixed-task checkpoint. Training prompt: "投筹码 VIVE 20260709".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_chip_0709_mix",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="chip_0709_mix"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "chip 0710 multi" run. Same dataset/transform layout
+    # as pi05_umi_dual_arm_chip_0709_mix (LeRobot v2.1 -> 16-dim two-arm pose,
+    # 16-dim actions); only the norm-stats asset_id differs: the checkpoint stores
+    # them under assets/chip_0710_multi.
+    # Training prompt: "sort chips into wooden boxes based on football position".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_chip_0710_multi",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) -- must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to the training dataset; unused at inference.
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="chip_0710_multi"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
     # Pi0.5 variant for the "whitebox close lid 0707" run. Same dataset/transform
     # layout as pi05_umi_dual_arm_v2 (LeRobot v2.1 -> 16-dim two-arm pose, 16-dim
     # actions), only the norm-stats asset_id differs: the checkpoint stores them
@@ -1342,6 +1393,232 @@ _CONFIGS = [
             repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
             # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
             assets=AssetsConfig(asset_id="giftbox_zdworkordie_0706_2470episodes"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "multibox pick-and-place 0708" run (1030 episodes). Same
+    # dataset/transform layout as pi05_umi_dual_arm_giftbox_zdworkordie_0706 (LeRobot
+    # v2.1 -> 16-dim two-arm pose, 16-dim actions); only the norm-stats asset_id differs:
+    # the checkpoint stores them under assets/multibox_pnp_0708_1030episodes
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_multibox_pnp_0708_1030episodes).
+    # Training prompt: "Place gifts into the gift box one by one".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_pnp_0708",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_pnp_0708_1030episodes"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "multibox close-lid 0708" run (445 episodes). Same
+    # dataset/transform layout as above; only the norm-stats asset_id differs: the
+    # checkpoint stores them under assets/multibox_closelid_0708_445episodes
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_multibox_closelid_0708_445episodes).
+    # Training prompt (default_prompt): "Close the gift box lid and press it down".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_closelid_0708",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_closelid_0708_445episodes"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_umi_dual_arm_quat_mirror_xz",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=48, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            repo_id="/mnt/workspace/zhangzicheng/DATA/pick_gift_test_mirror/giftbox_0628_1912episodes_qc_accept_mirror_xz",
+            assets=AssetsConfig(asset_id="giftbox_0628_1912_mirror_xz"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+            # mask_absolute_state_pose=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        num_workers=16,
+    ),
+    TrainConfig(
+        name="pi05_umi_dual_arm_quat_chip_0710_fix_left_hand",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=48, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            repo_id="/mnt/workspace/zhangzicheng/DATA/0710_chip_0709_1952episodes_fix_left_hand_transform",
+            assets=AssetsConfig(asset_id="chip_0709_1952_fix_left_hand_transform"),
+            base_config=DataConfig(
+                prompt_from_task=False,
+            ),
+            # default_prompt="pick up the blue gift and place it into the black box container",
+            # mask_absolute_state_pose=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=100_000,
+        save_interval=10_000,
+        num_workers=16,
+    ),
+    # TrainConfig(
+    #     name="pi05_umi_dual_arm_quat_chip_0710_fix_left_hand",
+    #     model=pi0_config.Pi0Config(pi05=True, action_horizon=48, discrete_state_input=False),
+    #     data=UmiDualArmDataConfig(
+    #         repo_id="/mnt/workspace/zhangzicheng/DATA/0710_chip_0709_1952episodes_fix_left_hand_transform",
+    #         assets=AssetsConfig(asset_id="chip_0709_1952_fix_left_hand_transform"),
+    #         base_config=DataConfig(
+    #             prompt_from_task=False,
+    #         ),
+    #         # default_prompt="pick up the blue gift and place it into the black box container",
+    #         # mask_absolute_state_pose=False,
+    #     ),
+    #     weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+    #     num_train_steps=100_000,
+    #     save_interval=10_000,
+    #     num_workers=16,
+    # ),
+    TrainConfig(
+        name="pi05_umi_dual_arm_quat_chip_0710_left_right_mixed",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=48, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # repo_ids=(
+            #     "/mnt/workspace/zhangzicheng/DATA/0710_chip_0709_1952episodes_fix_left_hand_transform_mirror_xz",
+            #     "/mnt/workspace/zhangzicheng/DATA/0710_chip_0709_1952episodes_fix_left_hand_transform",
+            # ),
+            repo_id="/mnt/workspace/zhangzicheng/DATA/0710_chip_0709_1952episodes_fix_left_hand_transform_mirror_xz",
+            # repo_action_supervision=("left", "right"),
+            assets=AssetsConfig(asset_id="chip_0709_1952_left_right_mixed"),
+            base_config=DataConfig(
+                prompt_from_task=False,
+            ),
+            # default_prompt="pick up the blue gift and place it into the black box container",
+            # mask_absolute_state_pose=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=100_000,
+        save_interval=10_000,
+        num_workers=16,
+    ),
+    #
+    # Pi0.5 variant for the "multibox pnp + close-lid mixed-training" run. Same
+    # dataset/transform layout as above; only the norm-stats asset_id differs: the
+    # checkpoint stores them under assets/multibox_pnp_closelid_mixtrain
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_multibox_pnp_closelid_mixtrain).
+    # Training prompt: "Place gifts into the gift box one by one or close the lid".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_pnp_closelid_mixtrain",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_pnp_closelid_mixtrain"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 recovery fine-tune of the "multibox pick-and-place 0708" run. Same
+    # dataset/transform layout as pi05_umi_dual_arm_multibox_pnp_0708; only the
+    # norm-stats asset_id differs: the checkpoint stores them under
+    # assets/multibox_pnp_recovery_0708_ft
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_multibox_pnp_recovery_0708_ft).
+    # Training prompt: "Place gifts into the gift box one by one".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_pnp_recovery_0708_ft",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_pnp_recovery_0708_ft"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 recovery fine-tune built on the "multibox pnp + close-lid mixed-training"
+    # checkpoint. Same dataset/transform layout as
+    # pi05_umi_dual_arm_multibox_pnp_closelid_mixtrain; only the norm-stats asset_id
+    # differs: the checkpoint stores them under
+    # assets/multibox_pnp_closelid_mixtrain_ckpt_recovery_ft
+    # (dir openpi_ckpt/pi05_multibox_pnp_closelid_mixtrain_ckpt_recovery_ft).
+    # Training prompt: "Place gifts into the gift box one by one or close the lid".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_pnp_closelid_mixtrain_ckpt_recovery_ft",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_pnp_closelid_mixtrain_ckpt_recovery_ft"),
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+    ),
+    #
+    # Pi0.5 variant for the "multibox pnp + close-lid mixed-task 0708" run. Same
+    # dataset/transform layout as pi05_umi_dual_arm_multibox_pnp_closelid_mixtrain;
+    # only the norm-stats asset_id differs: the checkpoint stores them under
+    # assets/multibox_pnp_closelid_mix_0708
+    # (dir /home/cym/SuperInference.openpi/openpi_ckpt/pi05_multibox_pnp_closelid_mix_0708).
+    # Training prompt: "place the gift into the gift box then close the lid".
+    #
+    TrainConfig(
+        name="pi05_umi_dual_arm_multibox_pnp_closelid_mix_0708",
+        # pi05 model trained with discrete_state_input=False (continuous state, like pi0)
+        # and the real absolute state (mask_state=False) — must be set explicitly or pi05
+        # defaults discrete_state_input to True and the state pathway mismatches the ckpt.
+        model=pi0_config.Pi0Config(pi05=True, discrete_state_input=False),
+        data=UmiDualArmDataConfig(
+            # CHANGE ME: absolute path to your new dataset (training only; unused at inference).
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            # Must match the checkpoint's assets/<asset_id>/norm_stats.json folder name.
+            assets=AssetsConfig(asset_id="multibox_pnp_closelid_mix_0708"),
             base_config=DataConfig(
                 prompt_from_task=True,
             ),
