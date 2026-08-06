@@ -21,6 +21,7 @@ class Pi0Config(_model.BaseModelConfig):
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
     reactive_in_use: bool = False
+    residual_policy_in_use: bool = False
     reactive_action_expert_variant: _gemma.Variant = "gemma_300m"
     cross_attention_config: _gemma.Variant = "gemma_300m"
     original_head: bool = False
@@ -40,6 +41,8 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     def __post_init__(self):
+        if self.reactive_in_use and self.residual_policy_in_use:
+            raise ValueError("reactive_in_use and residual_policy_in_use cannot both be enabled.")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -66,7 +69,7 @@ class Pi0Config(_model.BaseModelConfig):
         with at.disable_typechecking():
             wrench_spec = (
                 jax.ShapeDtypeStruct([batch_size, self.action_horizon, 6], jnp.float32)
-                if self.reactive_in_use
+                if self.reactive_in_use or self.residual_policy_in_use
                 else None
             )
             observation_spec = _model.Observation(
@@ -91,6 +94,10 @@ class Pi0Config(_model.BaseModelConfig):
 
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
         """Returns the freeze filter based on the model config."""
+        if self.residual_policy_in_use:
+            residual_filter = nnx_utils.PathRegex(".*residual_policy.*")
+            return nnx.Not(residual_filter)
+
         filters = []
         has_lora = False
         gemma_params_filter = nnx_utils.PathRegex(".*llm.*")

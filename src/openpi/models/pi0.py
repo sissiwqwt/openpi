@@ -11,6 +11,7 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import residual_policy as _residual_policy
 from openpi.models.gru import GRUNetwork as gru
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
@@ -91,7 +92,12 @@ def make_cross_attn_mask(spec_modules):
             mask_row = jnp.array([k <= (i - s3 - 1) for k in range(s2)], dtype=bool)
         else:
             mask_row = jnp.array([k <= (i - s3) for k in range(s2)], dtype=bool)
+        # if s1 == s2 + 1:
+        #     mask_row = jnp.array([(k <= (i - s3 - 1) and k == 0) for k in range(s2)], dtype=bool)
+        # else:
+        #     mask_row = jnp.array([(k <= (i - s3) and k == 0) for k in range(s2)], dtype=bool)
         attn_mask = attn_mask.at[:, 0, i].set(mask_row)
+    # jax.debug.callback(save_attn_mask, attn_mask[0][0])
     return attn_mask
 
 def save_attn_mask(attn_mask, file_path="attn_mask.png"):
@@ -148,6 +154,7 @@ class Pi0(_model.BaseModel):
         self.pi05 = config.pi05
         self.use_state = config.use_state
         self.reactive_in_use = config.reactive_in_use
+        self.residual_policy_in_use = config.residual_policy_in_use
         self.original_head = config.original_head
         self.cross_attention_latency = config.cross_attention_latency
 
@@ -190,6 +197,24 @@ class Pi0(_model.BaseModel):
             wrench_gru.lazy_init(rngs=rngs, method="init")
             model_parts["wrench_gru"] = wrench_gru
         self.PaliGemma = nnx.Dict(**model_parts)
+
+        if config.residual_policy_in_use:
+            residual_wrench_gru = gru(
+                hidden_size=action_expert_config.width // 2,
+                output_size=action_expert_config.width,
+                action_horizon=config.action_horizon,
+            )
+            residual_wrench_gru.lazy_init(rngs=rngs, method="init")
+            residual_core = _residual_policy.ResidualPolicy(
+                action_dim=config.action_dim,
+                action_horizon=config.action_horizon,
+                width=action_expert_config.width,
+                mlp_dim=action_expert_config.mlp_dim,
+                cross_config=cross_config,
+                dtype=config.dtype,
+            )
+            residual_core.lazy_init(rngs=rngs, method="init", prefix_width=paligemma_config.width)
+            self.residual_policy = nnx.Dict(wrench_gru=residual_wrench_gru, core=residual_core)
 
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         if config.pi05:
@@ -302,21 +327,149 @@ class Pi0(_model.BaseModel):
         if observation.wrench is None:
             batch_size = observation.state.shape[0]
             wrench = jnp.zeros((batch_size, self.action_horizon, 6), dtype=observation.state.dtype)
-            wrench_mask = jnp.zeros((batch_size,), dtype=jnp.bool_)
         else:
             wrench = observation.wrench
-            # Older or partially transformed datasets may provide wrench values
-            # without an explicit batch-level validity mask.
-            if observation.wrench_mask is None:
-                wrench_mask = jnp.ones((wrench.shape[0],), dtype=jnp.bool_)
-            else:
-                wrench_mask = observation.wrench_mask
+        wrench_mask = self._get_wrench_mask(observation)
+        if self.residual_policy_in_use:
+            return self.residual_policy.wrench_gru(wrench) * wrench_mask[:, None, None]
         return self.PaliGemma.wrench_gru(wrench) * wrench_mask[:, None, None]
+
+    def _get_wrench_mask(self, observation: _model.Observation):
+        if observation.wrench is None:
+            batch_size = observation.state.shape[0]
+            return jnp.zeros((batch_size,), dtype=jnp.bool_)
+        if observation.wrench_mask is None:
+            return jnp.ones((observation.wrench.shape[0],), dtype=jnp.bool_)
+        return observation.wrench_mask
+
+    def _sample_base_actions_with_prefix(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        num_steps: int = 10,
+        noise: jax.Array | None = None,
+    ):
+        dt = -1.0 / num_steps
+        batch_size = observation.state.shape[0]
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None],
+            mask=prefix_attn_mask,
+            positions=positions,
+            memory=None,
+            cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
+            cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
+        )
+
+        def step(carry):
+            x_t, time = carry
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                observation, x_t, jnp.broadcast_to(time, batch_size)
+            )
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            pref_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            full_attn_mask = jnp.concatenate([pref_attn_mask, suffix_attn_mask], axis=-1)
+            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+            (_, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+                memory=None,
+                cross_positions=[jnp.zeros((batch_size, 1), dtype=jnp.int32)] * 2,
+                cross_attn_mask=jnp.zeros((batch_size, 1, 1, 1), dtype=bool),
+            )
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return x_t + dt * v_t, time + dt
+
+        def cond(carry):
+            return carry[1] >= -dt / 2
+
+        base_actions, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        return base_actions, prefix_tokens, prefix_mask
+
+    def _compute_residual_loss(
+        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
+    ):
+        preprocess_rng, base_rng, noise_rng, time_rng = jax.random.split(rng, 4)
+        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+
+        base_actions, prefix_tokens, prefix_mask = self._sample_base_actions_with_prefix(base_rng, observation)
+        base_actions = jax.lax.stop_gradient(base_actions)
+        prefix_tokens = jax.lax.stop_gradient(prefix_tokens)
+        residual_target = actions - base_actions
+
+        batch_shape = actions.shape[:-2]
+        noise = jax.random.normal(noise_rng, actions.shape)
+        time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
+        noisy_residual = time[..., None, None] * noise + (1 - time[..., None, None]) * residual_target
+
+        wrench_memory = self._get_wrench_memory(observation)
+        wrench_mask = self._get_wrench_mask(observation)
+        residual_pred = self.residual_policy.core(
+            prefix_tokens,
+            prefix_mask,
+            wrench_memory,
+            wrench_mask,
+            noisy_residual,
+            time,
+        )
+        return jnp.mean(jnp.square(residual_pred - residual_target), axis=-1)
+
+    def _sample_actions_with_residual(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        num_steps: int = 10,
+        noise: jax.Array | None = None,
+    ) -> _model.Actions:
+        observation = _model.preprocess_observation(None, observation, train=False)
+        base_rng, residual_rng = jax.random.split(rng)
+        base_actions, prefix_tokens, prefix_mask = self._sample_base_actions_with_prefix(
+            base_rng,
+            observation,
+            num_steps=num_steps,
+            noise=noise,
+        )
+        batch_size = observation.state.shape[0]
+        wrench_memory = self._get_wrench_memory(observation)
+        wrench_mask = self._get_wrench_mask(observation)
+        residual_noise = jax.random.normal(residual_rng, base_actions.shape)
+        dt = -1.0 / num_steps
+
+        def step(carry):
+            residual_x_t, time = carry
+            residual_x0 = self.residual_policy.core(
+                prefix_tokens,
+                prefix_mask,
+                wrench_memory,
+                wrench_mask,
+                residual_x_t,
+                jnp.broadcast_to(time, (batch_size,)),
+            )
+            residual_v_t = (residual_x_t - residual_x0) / jnp.maximum(time, 1e-6)
+            return residual_x_t + dt * residual_v_t, time + dt
+
+        def cond(carry):
+            return carry[1] >= -dt / 2
+
+        residual_actions, _ = jax.lax.while_loop(cond, step, (residual_noise, 1.0))
+        return base_actions + residual_actions
 
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        if self.residual_policy_in_use:
+            return self._compute_residual_loss(rng, observation, actions, train=train)
+
         if not self.reactive_in_use:
             preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
             observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
@@ -395,6 +548,9 @@ class Pi0(_model.BaseModel):
         num_steps: int = 10,
         noise: jax.Array | None = None,
     ) -> _model.Actions:
+        if self.residual_policy_in_use:
+            return self._sample_actions_with_residual(rng, observation, num_steps=num_steps, noise=noise)
+
         if not self.reactive_in_use:
             observation = _model.preprocess_observation(None, observation, train=False)
             dt = -1.0 / num_steps

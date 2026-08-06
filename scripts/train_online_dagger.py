@@ -148,7 +148,7 @@ def init_train_state(
     train_state_shape = jax.eval_shape(init, init_rng)
     state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
 
-    if resume:
+    if resume and not getattr(config.model, "residual_policy_in_use", False):
         return train_state_shape, state_sharding
 
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
@@ -291,8 +291,15 @@ def main(args: _config.OnlineDaggerTrainConfig):
         config = dataclasses.replace(config, resume=True)
     if args.init_checkpoint:
         logging.info(f"Using custom init checkpoint: {args.init_checkpoint}")
+        weight_loader = _weight_loaders.CheckpointWeightLoader(params_path=args.init_checkpoint)
+        if getattr(config.model, "residual_policy_in_use", False):
+            weight_loader = _weight_loaders.OverlayWeightLoader(
+                base_loader=config.weight_loader,
+                overlay_params_path=args.init_checkpoint,
+            )
         config = dataclasses.replace(
-            config, weight_loader=_weight_loaders.CheckpointWeightLoader(params_path=args.init_checkpoint)
+            config,
+            weight_loader=weight_loader,
         )
     if args.save_interval is not None:
         config = dataclasses.replace(config, save_interval=args.save_interval)
@@ -397,13 +404,23 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     train_state = maybe_copy_reactive_expert_params(
-        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+        train_state,
+        enabled=(
+            config.copy_reactive_from_action_expert
+            and not resuming
+            and not getattr(config.model, "residual_policy_in_use", False)
+        ),
     )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
     if resuming:
-        train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+        train_state = _checkpoints.restore_state(
+            checkpoint_manager,
+            train_state,
+            data_loader,
+            params_filter=config.trainable_filter if getattr(config.model, "residual_policy_in_use", False) else None,
+        )
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
@@ -511,7 +528,15 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             try:
-                _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+                _checkpoints.save_state(
+                    checkpoint_manager,
+                    train_state,
+                    data_loader,
+                    step,
+                    params_filter=(
+                        config.trainable_filter if getattr(config.model, "residual_policy_in_use", False) else None
+                    ),
+                )
                 checkpoint_manager.wait_until_finished()
             except Exception as e:
                 logging.error(f"Failed to save checkpoint at step {step}: {e}")

@@ -55,6 +55,21 @@ class CheckpointWeightLoader(WeightLoader):
 
 
 @dataclasses.dataclass(frozen=True)
+class OverlayWeightLoader(WeightLoader):
+    """Loads base params first, then overlays a partial checkpoint on top."""
+
+    base_loader: WeightLoader
+    overlay_params_path: str
+
+    def load(self, params: at.Params) -> at.Params:
+        base_params = self.base_loader.load(params)
+        overlay_params = _model.restore_params(
+            download.maybe_download(self.overlay_params_path), restore_type=np.ndarray
+        )
+        return _merge_params(overlay_params, base_params, missing_regex=".*")
+
+
+@dataclasses.dataclass(frozen=True)
 class PaliGemmaWeightLoader(WeightLoader):
     """Loads weights from the official PaliGemma checkpoint.
 

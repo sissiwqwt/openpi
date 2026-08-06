@@ -1,5 +1,6 @@
 from flax import nnx
 import jax
+import jax.numpy as jnp
 import pytest
 
 from openpi.models import model as _model
@@ -22,6 +23,38 @@ def test_pi0_model():
 
     actions = nnx_utils.module_jit(model.sample_actions)(key, obs, num_steps=10)
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
+
+
+def test_pi0_residual_policy_model():
+    key = jax.random.key(0)
+    config = pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    model = config.create(key)
+
+    batch_size = 2
+    obs, act = config.fake_obs(batch_size), config.fake_act(batch_size)
+
+    loss = nnx_utils.module_jit(model.compute_loss)(key, obs, act)
+    assert loss.shape == (batch_size, config.action_horizon)
+
+    actions = nnx_utils.module_jit(model.sample_actions)(key, obs, num_steps=2)
+    assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
+
+    base_rng, _ = jax.random.split(key)
+    base_actions, _, _ = model._sample_base_actions_with_prefix(
+        base_rng,
+        _model.preprocess_observation(None, obs, train=False),
+        num_steps=2,
+    )
+    assert bool(jnp.allclose(actions, base_actions, atol=1e-4))
 
 
 def test_pi0_lora_model():

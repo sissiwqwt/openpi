@@ -3,11 +3,15 @@ import os
 import pathlib
 from typing import Any
 
+from flax import nnx
+from flax import traverse_util
+import jax
 import jax.numpy as jnp
 
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
 import openpi.shared.download as download
+import openpi.shared.array_typing as at
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
 import openpi.transforms as transforms
@@ -53,6 +57,8 @@ def create_trained_policy(
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
+    elif getattr(train_config.model, "residual_policy_in_use", False):
+        model = _load_residual_policy_model(train_config, checkpoint_dir / "params")
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
@@ -92,3 +98,37 @@ def create_trained_policy(
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
     )
+
+
+def _drop_abstract_leaves(params: at.Params) -> at.Params:
+    flat_params = traverse_util.flatten_dict(params)
+    return traverse_util.unflatten_dict(
+        {key: value for key, value in flat_params.items() if not isinstance(value, jax.ShapeDtypeStruct)}
+    )
+
+
+def _assert_no_abstract_leaves(params: at.Params) -> None:
+    flat_params = traverse_util.flatten_dict(params, sep="/")
+    missing = [key for key, value in flat_params.items() if isinstance(value, jax.ShapeDtypeStruct)]
+    if missing:
+        preview = ", ".join(missing[:5])
+        raise ValueError(f"Residual policy load left abstract params unresolved: {preview}")
+
+
+def _load_residual_policy_model(train_config: _config.TrainConfig, params_path: pathlib.Path) -> _model.BaseModel:
+    model = nnx.eval_shape(train_config.model.create, jax.random.key(0))
+    graphdef, state = nnx.split(model)
+
+    base_params = train_config.weight_loader.load(state.to_pure_dict())
+    if any(isinstance(value, jax.ShapeDtypeStruct) for value in traverse_util.flatten_dict(base_params).values()):
+        raise ValueError(
+            "Residual policy loading requires train_config.weight_loader to provide a concrete fixed base policy."
+        )
+    base_params = _drop_abstract_leaves(base_params)
+    state.replace_by_pure_dict(base_params)
+
+    residual_params = _model.restore_params(params_path, dtype=jnp.bfloat16)
+    state.replace_by_pure_dict(residual_params)
+    _assert_no_abstract_leaves(state.to_pure_dict())
+
+    return nnx.merge(graphdef, state)

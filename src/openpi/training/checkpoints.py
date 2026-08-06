@@ -7,6 +7,7 @@ import logging
 from typing import Protocol
 
 from etils import epath
+from flax import nnx
 import jax
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
@@ -67,6 +68,8 @@ def save_state(
     state: training_utils.TrainState,
     data_loader: _data_loader.DataLoader,
     step: int,
+    *,
+    params_filter: nnx.filterlib.Filter | None = None,
 ):
     def save_assets(directory: epath.Path):
         # Save the normalization stats.
@@ -77,7 +80,8 @@ def save_state(
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
-        train_state, params = _split_params(state)
+        checkpoint_state = _filter_checkpoint_params(state, params_filter)
+        train_state, params = _split_params(checkpoint_state)
     items = {
         "assets": save_assets,
         "train_state": train_state,
@@ -91,12 +95,15 @@ def restore_state(
     state: training_utils.TrainState,
     data_loader: _data_loader.DataLoader,
     step: int | None = None,
+    *,
+    params_filter: nnx.filterlib.Filter | None = None,
 ) -> training_utils.TrainState:
     del data_loader
 
     with at.disable_typechecking():
         # Split params that can be used for inference into a separate item.
-        train_state, params = _split_params(state)
+        checkpoint_state = _filter_checkpoint_params(state, params_filter)
+        train_state, params = _split_params(checkpoint_state)
         restored = checkpoint_manager.restore(
             step,
             items={
@@ -104,7 +111,10 @@ def restore_state(
                 "params": {"params": params},
             },
         )
-    return _merge_params(restored["train_state"], restored["params"])
+        restored_state = _merge_params(restored["train_state"], restored["params"])
+        if params_filter is not None:
+            return _merge_partial_checkpoint_state(state, restored_state)
+    return restored_state
 
 
 def load_norm_stats(assets_dir: epath.Path | str, asset_id: str) -> dict[str, _normalize.NormStats] | None:
@@ -157,3 +167,34 @@ def _merge_params(train_state: training_utils.TrainState, params: dict[str, at.P
     if train_state.params:
         return dataclasses.replace(train_state, ema_params=params["params"])
     return dataclasses.replace(train_state, params=params["params"])
+
+
+def _filter_checkpoint_params(
+    state: training_utils.TrainState, params_filter: nnx.filterlib.Filter | None
+) -> training_utils.TrainState:
+    if params_filter is None:
+        return state
+
+    ema_params = None if state.ema_params is None else state.ema_params.filter(params_filter)
+    return dataclasses.replace(state, params=state.params.filter(params_filter), ema_params=ema_params)
+
+
+def _replace_state_subset(full: nnx.State | None, subset: nnx.State | None) -> nnx.State | None:
+    if full is None or subset is None:
+        return full
+    full.replace_by_pure_dict(subset.to_pure_dict())
+    return full
+
+
+def _merge_partial_checkpoint_state(
+    base_state: training_utils.TrainState, partial_state: training_utils.TrainState
+) -> training_utils.TrainState:
+    params = _replace_state_subset(base_state.params, partial_state.params)
+    ema_params = _replace_state_subset(base_state.ema_params, partial_state.ema_params)
+    return dataclasses.replace(
+        base_state,
+        step=partial_state.step,
+        params=params,
+        opt_state=partial_state.opt_state,
+        ema_params=ema_params,
+    )

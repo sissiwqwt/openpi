@@ -429,7 +429,11 @@ class LeRobotSingleiPhoneFlexivDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *args, **kwargs) -> DataConfig:
-        include_wrench = self.use_wrench or getattr(model_config, "reactive_in_use", False)
+        include_wrench = (
+            self.use_wrench
+            or getattr(model_config, "reactive_in_use", False)
+            or getattr(model_config, "residual_policy_in_use", False)
+        )
         # include_wrench = self.use_wrench
 
         repack_structure = {
@@ -899,6 +903,13 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if (
+            getattr(self.model, "residual_policy_in_use", False)
+            and isinstance(self.freeze_filter, nnx.Nothing)
+            and hasattr(self.model, "get_freeze_filter")
+        ):
+            object.__setattr__(self, "freeze_filter", self.model.get_freeze_filter())
+
 
 @dataclasses.dataclass(frozen=True)
 class OnlineDaggerTrainConfig:
@@ -969,6 +980,25 @@ class OnlineDaggerTrainConfig:
     sync_timeout: int = 120  # Timeout for checkpoint sync requests
     sync_retries: int = 3  # Number of retries for checkpoint sync
 
+pi05_residual = pi0_config.Pi0Config(
+    pi05=True,
+    action_horizon=10,
+    discrete_state_input=False,
+    reactive_in_use=False,
+    residual_policy_in_use=True,
+    use_state=False,
+    original_head=False,
+    cross_attention_latency=3,
+)
+
+pi05_residual_debug = dataclasses.replace(
+    pi05_residual,
+    paligemma_variant="dummy",
+    action_expert_variant="dummy",
+    cross_attention_config="dummy",
+    action_horizon=4,
+)
+
 # Use `get_config` if you need to get a config by name in your 
 _CONFIGS = [
     TrainConfig(
@@ -1018,6 +1048,31 @@ _CONFIGS = [
         ema_decay=0.999,
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         copy_reactive_from_action_expert=True,
+        pytorch_weight_path="/path/to/your/pytorch_weight_path",
+        num_train_steps=30_000,
+        keep_period=500,
+        fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_iPhoneSingle_book_insertion_v3_100_residual",
+        model=pi05_residual,
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/book_insertion_v3_100",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        copy_reactive_from_action_expert=False,
+        freeze_filter=pi05_residual.get_freeze_filter(),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
         keep_period=500,
@@ -1098,7 +1153,7 @@ _CONFIGS = [
         copy_reactive_from_action_expert=True,
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
-        keep_period=1000,
+        keep_period=500,
         fsdp_devices=2,
     ),
     TrainConfig(
@@ -2649,6 +2704,34 @@ _CONFIGS = [
         overwrite=True,
         exp_name="debug_pi05",
         wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_iPhoneSingle_book_insertion_v3_100_residual_debug",
+        model=pi05_residual_debug,
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/book_insertion_v3_100",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+            assets=AssetsConfig(
+                assets_dir="assets/pi05_iPhoneSingle_book_insertion_v3_100_reactive",
+                asset_id="flexiv/book_insertion_v3_100",
+            ),
+        ),
+        batch_size=1,
+        num_workers=0,
+        lr_schedule=_optimizer.RsqrtDecaySchedule(warmup_steps=1, peak_lr=5e-5, timescale=10),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=None,
+        weight_loader=weight_loaders.NoOpWeightLoader(),
+        copy_reactive_from_action_expert=False,
+        overwrite=True,
+        save_interval=1,
+        log_interval=1,
+        keep_period=1,
+        num_train_steps=2,
+        fsdp_devices=1,
+        wandb_enabled=False,
+        online_use_wrench=True,
     ),
     #
     # RoboArena configs.

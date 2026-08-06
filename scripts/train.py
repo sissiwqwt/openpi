@@ -175,7 +175,7 @@ def init_train_state(
     train_state_shape = jax.eval_shape(init, init_rng)
     state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
 
-    if resume:
+    if resume and not getattr(config.model, "residual_policy_in_use", False):
         return train_state_shape, state_sharding
 
     partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
@@ -307,13 +307,24 @@ def main(config: _config.TrainConfig):
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     train_state = maybe_copy_reactive_expert_params(
-        train_state, enabled=(config.copy_reactive_from_action_expert and not resuming)
+        train_state,
+        enabled=(
+            config.copy_reactive_from_action_expert
+            and getattr(config.model, "reactive_in_use", False)
+            and not getattr(config.model, "residual_policy_in_use", False)
+            and not resuming
+        ),
     )
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
     if resuming:
-        train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+        train_state = _checkpoints.restore_state(
+            checkpoint_manager,
+            train_state,
+            data_loader,
+            params_filter=config.trainable_filter if getattr(config.model, "residual_policy_in_use", False) else None,
+        )
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
@@ -359,7 +370,13 @@ def main(config: _config.TrainConfig):
         batch = next(data_iter)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+            _checkpoints.save_state(
+                checkpoint_manager,
+                train_state,
+                data_loader,
+                step,
+                params_filter=config.trainable_filter if getattr(config.model, "residual_policy_in_use", False) else None,
+            )
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()
