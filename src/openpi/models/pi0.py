@@ -495,10 +495,31 @@ class Pi0(_model.BaseModel):
             num_steps=num_steps,
             noise=noise,
         )
+        residual_actions = self._sample_residual_actions(
+            residual_rng,
+            observation,
+            base_actions=base_actions,
+            prefix_tokens=prefix_tokens,
+            prefix_mask=prefix_mask,
+            num_steps=num_steps,
+        )
+        return base_actions + residual_actions
+
+    def _sample_residual_actions(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        base_actions: jax.Array,
+        prefix_tokens: jax.Array,
+        prefix_mask: jax.Array,
+        num_steps: int = 10,
+    ) -> jax.Array:
+        """Sample only the residual chunk for a cached base plan."""
         batch_size = observation.state.shape[0]
         wrench_memory = self._get_wrench_memory(observation)
         wrench_mask = self._get_wrench_mask(observation)
-        residual_noise = jax.random.normal(residual_rng, base_actions.shape)
+        residual_noise = jax.random.normal(rng, base_actions.shape)
         dt = -1.0 / num_steps
 
         def step(carry):
@@ -517,7 +538,7 @@ class Pi0(_model.BaseModel):
             return carry[1] >= -dt / 2
 
         residual_actions, _ = jax.lax.while_loop(cond, step, (residual_noise, 1.0))
-        return base_actions + residual_actions
+        return residual_actions
 
     @override
     def compute_loss(
