@@ -14,6 +14,7 @@ from openpi.models import pi0_config
 from openpi.models import residual_policy as _residual_policy
 from openpi.models.gru import GRUNetwork as gru
 import openpi.models.gemma as _gemma
+import openpi.shared.jax_debug as _jax_debug
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
@@ -342,6 +343,26 @@ class Pi0(_model.BaseModel):
             return jnp.ones((observation.wrench.shape[0],), dtype=jnp.bool_)
         return observation.wrench_mask
 
+    def sample_base_actions(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        num_steps: int = 10,
+        noise: jax.Array | None = None,
+    ) -> _model.Actions:
+        """Sample only the frozen base-policy action chunk for residual target generation."""
+
+        observation = _model.preprocess_observation(None, observation, train=False)
+        base_actions, _, _ = self._sample_base_actions_with_prefix(
+            rng,
+            observation,
+            num_steps=num_steps,
+            noise=noise,
+            debug=False,
+        )
+        return base_actions
+
     def _sample_base_actions_with_prefix(
         self,
         rng: at.KeyArrayLike,
@@ -349,6 +370,7 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int = 10,
         noise: jax.Array | None = None,
+        debug: bool = True,
     ):
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
@@ -392,27 +414,55 @@ class Pi0(_model.BaseModel):
             return carry[1] >= -dt / 2
 
         base_actions, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        if debug:
+            _jax_debug.inspect(
+                "residual/base_actions",
+                base_actions,
+                prefix_tokens,
+                prefix_mask,
+                names=("base_actions", "prefix_tokens", "prefix_mask"),
+            )
         return base_actions, prefix_tokens, prefix_mask
 
     def _compute_residual_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ):
-        preprocess_rng, base_rng, noise_rng, time_rng = jax.random.split(rng, 4)
+        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
-        base_actions, prefix_tokens, prefix_mask = self._sample_base_actions_with_prefix(base_rng, observation)
-        base_actions = jax.lax.stop_gradient(base_actions)
+        prefix_tokens, prefix_mask, _ = self.embed_prefix(observation)
         prefix_tokens = jax.lax.stop_gradient(prefix_tokens)
-        residual_target = actions - base_actions
+        residual_target = actions
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
         noisy_residual = time[..., None, None] * noise + (1 - time[..., None, None]) * residual_target
+        residual_velocity = noise - residual_target
 
         wrench_memory = self._get_wrench_memory(observation)
         wrench_mask = self._get_wrench_mask(observation)
-        residual_pred = self.residual_policy.core(
+        _jax_debug.inspect(
+            "residual/targets",
+            residual_target,
+            noisy_residual,
+            residual_velocity,
+            residual_target[0],
+            time,
+            wrench_memory,
+            wrench_mask,
+            names=(
+                "residual_target",
+                "noisy_residual",
+                "residual_velocity",
+                "first_sample_residual_chunk",
+                "time",
+                "wrench_memory",
+                "wrench_mask",
+            ),
+            full_value_names=("first_sample_residual_chunk",),
+        )
+        residual_velocity_pred = self.residual_policy.core(
             prefix_tokens,
             prefix_mask,
             wrench_memory,
@@ -420,7 +470,14 @@ class Pi0(_model.BaseModel):
             noisy_residual,
             time,
         )
-        return jnp.mean(jnp.square(residual_pred - residual_target), axis=-1)
+        residual_loss = jnp.mean(jnp.square(residual_velocity_pred - residual_velocity), axis=-1)
+        _jax_debug.inspect(
+            "residual/prediction",
+            residual_velocity_pred,
+            residual_loss,
+            names=("residual_velocity_pred", "residual_loss"),
+        )
+        return residual_loss
 
     def _sample_actions_with_residual(
         self,
@@ -446,7 +503,7 @@ class Pi0(_model.BaseModel):
 
         def step(carry):
             residual_x_t, time = carry
-            residual_x0 = self.residual_policy.core(
+            residual_v_t = self.residual_policy.core(
                 prefix_tokens,
                 prefix_mask,
                 wrench_memory,
@@ -454,7 +511,6 @@ class Pi0(_model.BaseModel):
                 residual_x_t,
                 jnp.broadcast_to(time, (batch_size,)),
             )
-            residual_v_t = (residual_x_t - residual_x0) / jnp.maximum(time, 1e-6)
             return residual_x_t + dt * residual_v_t, time + dt
 
         def cond(carry):

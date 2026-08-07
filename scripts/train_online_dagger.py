@@ -14,6 +14,8 @@ import dataclasses
 import functools
 import logging
 import platform
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import etils.epath as epath
@@ -36,9 +38,11 @@ import openpi.training.checkpoints as _checkpoints
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.training.optimizer as _optimizer
+import openpi.training.residual_target_cache as _residual_targets
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
+import openpi.shared.jax_debug as _jax_debug
 from openpi.training.online_data_fetcher import OnlineDataFetcher
 from openpi.training.checkpoint_sync import CheckpointSyncServer
 from train import maybe_copy_reactive_expert_params
@@ -54,6 +58,52 @@ CONTROL_FLAG_FEATURE_SPEC = {
     "shape": (1,),
     "names": [CONTROL_FLAG_FEATURE_NAME],
 }
+
+
+class _PrefetchIterator:
+    """Keep data preparation ahead of the device train step.
+
+    The iterator owns a single producer thread so the underlying dataset iterator is
+    never advanced concurrently. A small future queue overlaps image decoding and
+    transforms with the previous JAX step without changing batch shapes.
+    """
+
+    def __init__(self, iterable, depth: int):
+        if depth < 0:
+            raise ValueError(f"prefetch depth must be non-negative, got {depth}")
+        self._iterator = iter(iterable)
+        self._depth = depth
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openpi-data-prefetch") if depth else None
+        self._futures = deque()
+        self._closed = False
+        for _ in range(depth):
+            self._submit()
+
+    def _submit(self) -> None:
+        if self._executor is not None and not self._closed:
+            self._futures.append(self._executor.submit(next, self._iterator))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self._futures:
+            return next(self._iterator)
+        future = self._futures.popleft()
+        try:
+            value = future.result()
+        except StopIteration:
+            self.close()
+            raise
+        self._submit()
+        return value
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 def init_logging():
@@ -164,6 +214,40 @@ def init_train_state(
     return train_state, state_sharding
 
 
+def _update_ema_params(
+    config: _config.TrainConfig,
+    state: training_utils.TrainState,
+    new_params: nnx.State,
+) -> nnx.State | None:
+    if state.ema_decay is None:
+        return None
+    if state.ema_params is None:
+        raise ValueError("ema_params must be initialized when ema_decay is set")
+
+    def update_state(old_state: nnx.State, current_state: nnx.State) -> nnx.State:
+        current_by_path = current_state.flat_state()
+        return old_state.map(
+            lambda path, old: old.replace(
+                value=state.ema_decay * old.value + (1 - state.ema_decay) * current_by_path[path].value
+            )
+        )
+
+    if not getattr(config.model, "residual_policy_in_use", False):
+        return jax.tree.map(
+            lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new,
+            state.ema_params,
+            new_params,
+        )
+
+    # Frozen base parameters are identical in old/new state. Keep those leaves
+    # unchanged and run the EMA arithmetic only over the residual parameter tree.
+    trainable_ema = state.ema_params.filter(config.trainable_filter)
+    frozen_ema = state.ema_params.filter(nnx.Not(config.trainable_filter))
+    trainable_params = new_params.filter(config.trainable_filter)
+    updated_trainable_ema = update_state(trainable_ema, trainable_params)
+    return nnx.State.merge(frozen_ema, updated_trainable_ema)
+
+
 @at.typecheck
 def train_step(
     config: _config.TrainConfig,
@@ -196,26 +280,33 @@ def train_step(
 
     new_state = dataclasses.replace(state, step=state.step + 1, params=new_params, opt_state=new_opt_state)
     if state.ema_decay is not None:
-        new_state = dataclasses.replace(
-            new_state,
-            ema_params=jax.tree.map(
-                lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new, state.ema_params, new_params
+        new_state = dataclasses.replace(new_state, ema_params=_update_ema_params(config, state, new_params))
+
+    if getattr(config.model, "residual_policy_in_use", False):
+        # Residual training only updates the small residual module. Avoid walking
+        # the frozen base model just to compute a diagnostic norm every step.
+        kernel_params = new_params.filter(config.trainable_filter)
+    else:
+        kernel_params = nnx.state(
+            model,
+            nnx.All(
+                nnx.Param,
+                nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
+                lambda _, x: x.value.ndim > 1,
             ),
         )
-
-    kernel_params = nnx.state(
-        model,
-        nnx.All(
-            nnx.Param,
-            nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
-            lambda _, x: x.value.ndim > 1,
-        ),
-    )
     info = {
         "loss": loss,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
+    _jax_debug.inspect(
+        "train/metrics",
+        info["loss"],
+        info["grad_norm"],
+        info["param_norm"],
+        names=("loss", "grad_norm", "param_norm"),
+    )
     return new_state, info
 
 
@@ -235,7 +326,7 @@ def train_step_with_per_sample_loss(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
         chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss), chunked_loss
+        return jnp.mean(chunked_loss), jnp.mean(chunked_loss, axis=-1)
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
@@ -254,27 +345,98 @@ def train_step_with_per_sample_loss(
 
     new_state = dataclasses.replace(state, step=state.step + 1, params=new_params, opt_state=new_opt_state)
     if state.ema_decay is not None:
-        new_state = dataclasses.replace(
-            new_state,
-            ema_params=jax.tree.map(
-                lambda old, new: state.ema_decay * old + (1 - state.ema_decay) * new, state.ema_params, new_params
+        new_state = dataclasses.replace(new_state, ema_params=_update_ema_params(config, state, new_params))
+
+    if getattr(config.model, "residual_policy_in_use", False):
+        kernel_params = new_params.filter(config.trainable_filter)
+    else:
+        kernel_params = nnx.state(
+            model,
+            nnx.All(
+                nnx.Param,
+                nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
+                lambda _, x: x.value.ndim > 1,
             ),
         )
-
-    kernel_params = nnx.state(
-        model,
-        nnx.All(
-            nnx.Param,
-            nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
-            lambda _, x: x.value.ndim > 1,
-        ),
-    )
     info = {
         "loss": loss,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
     }
+    if getattr(config.model, "residual_policy_in_use", False):
+        info.update(
+            residual_core_grad_norm=optax.global_norm(
+                grads.filter(nnx_utils.PathRegex(".*residual_policy/core.*"))
+            ),
+            residual_output_grad_norm=optax.global_norm(
+                grads.filter(nnx_utils.PathRegex(".*residual_policy/core/action_out_proj.*"))
+            ),
+            residual_wrench_grad_norm=optax.global_norm(
+                grads.filter(nnx_utils.PathRegex(".*residual_policy/wrench_gru.*"))
+            ),
+        )
+    _jax_debug.inspect(
+        "train/metrics",
+        *info.values(),
+        names=tuple(info),
+    )
     return new_state, info, per_sample_loss
+
+
+def _configure_init_weight_loader(
+    config: _config.TrainConfig, args: _config.OnlineDaggerTrainConfig
+) -> _config.TrainConfig:
+    """Apply checkpoint initialization options to a training config.
+
+    Residual checkpoints intentionally contain only the trainable residual tree.
+    When both paths are supplied, initialize the frozen base tree first and overlay
+    the residual tree on top. The legacy single-checkpoint flags remain supported
+    for existing launch scripts.
+    """
+
+    is_residual = getattr(config.model, "residual_policy_in_use", False)
+    has_split_paths = args.base_init_checkpoint is not None or args.residual_init_checkpoint is not None
+
+    if not is_residual:
+        if has_split_paths or args.init_checkpoint_is_residual:
+            raise ValueError(
+                "--base-init-checkpoint/--residual-init-checkpoint are only valid for residual policies."
+            )
+        if args.init_checkpoint is None:
+            return config
+        logging.info("Using complete init checkpoint directly: %s", args.init_checkpoint)
+        return dataclasses.replace(
+            config,
+            weight_loader=_weight_loaders.CheckpointWeightLoader(params_path=args.init_checkpoint),
+        )
+
+    if args.init_checkpoint is not None and has_split_paths:
+        raise ValueError("Use either --init-checkpoint or the split residual checkpoint flags, not both.")
+
+    base_path = args.base_init_checkpoint
+    residual_path = args.residual_init_checkpoint
+    if args.init_checkpoint is not None:
+        if args.init_checkpoint_is_residual:
+            residual_path = args.init_checkpoint
+        else:
+            # Legacy residual runs passed a complete reactive checkpoint here.
+            base_path = args.init_checkpoint
+
+    base_loader = config.weight_loader
+    if base_path is not None:
+        base_loader = _weight_loaders.CheckpointWeightLoader(params_path=base_path)
+        logging.info("Using residual base-policy checkpoint: %s", base_path)
+
+    if residual_path is not None:
+        logging.info("Overlaying residual-policy checkpoint: %s", residual_path)
+        base_loader = _weight_loaders.OverlayWeightLoader(
+            base_loader=base_loader,
+            overlay_params_path=residual_path,
+        )
+    elif args.init_checkpoint_is_residual:
+        raise AssertionError("Residual init path should have been set from --init-checkpoint.")
+
+    return dataclasses.replace(config, weight_loader=base_loader)
 
 
 def main(args: _config.OnlineDaggerTrainConfig):
@@ -289,20 +451,26 @@ def main(args: _config.OnlineDaggerTrainConfig):
         config = dataclasses.replace(config, overwrite=True)
     if args.resume:
         config = dataclasses.replace(config, resume=True)
-    if args.init_checkpoint:
-        logging.info(f"Using custom init checkpoint: {args.init_checkpoint}")
-        weight_loader = _weight_loaders.CheckpointWeightLoader(params_path=args.init_checkpoint)
-        if getattr(config.model, "residual_policy_in_use", False):
-            weight_loader = _weight_loaders.OverlayWeightLoader(
-                base_loader=config.weight_loader,
-                overlay_params_path=args.init_checkpoint,
-            )
-        config = dataclasses.replace(
-            config,
-            weight_loader=weight_loader,
+    config = _configure_init_weight_loader(config, args)
+    if args.prefetch_batches < 0:
+        raise ValueError("--prefetch-batches must be non-negative")
+    if args.sampler_update_interval <= 0:
+        raise ValueError("--sampler-update-interval must be positive")
+    if args.batch_size is not None:
+        if args.batch_size <= 0:
+            raise ValueError("--batch-size must be positive")
+        config = dataclasses.replace(config, batch_size=args.batch_size)
+    if _jax_debug.enabled():
+        logging.warning(
+            "JAX debug callbacks are enabled; host-side summaries can serialize each train step "
+            "and lower GPU utilization."
         )
     if args.save_interval is not None:
         config = dataclasses.replace(config, save_interval=args.save_interval)
+    if args.log_interval is not None:
+        config = dataclasses.replace(config, log_interval=args.log_interval)
+    if args.num_train_steps is not None:
+        config = dataclasses.replace(config, num_train_steps=args.num_train_steps)
     if args.online_use_wrench:
         config = dataclasses.replace(config, online_use_wrench=True)
 
@@ -331,6 +499,31 @@ def main(args: _config.OnlineDaggerTrainConfig):
     )
     init_wandb(config, online_config, resuming=resuming, enabled=config.wandb_enabled)
 
+    train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+    train_state = maybe_copy_reactive_expert_params(
+        train_state,
+        enabled=(
+            config.copy_reactive_from_action_expert
+            and not resuming
+            and not getattr(config.model, "residual_policy_in_use", False)
+        ),
+    )
+    jax.block_until_ready(train_state)
+    logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
+
+    residual_target_cache_key = ""
+    if getattr(config.model, "residual_policy_in_use", False):
+        cache_weight_loader = config.weight_loader
+        if isinstance(cache_weight_loader, _weight_loaders.OverlayWeightLoader):
+            cache_weight_loader = cache_weight_loader.base_loader
+        residual_target_cache_key = _residual_targets.make_cache_key(
+            args.config_name,
+            repr(config.model),
+            repr(cache_weight_loader),
+            online_config.residual_target_num_steps,
+            online_config.residual_target_batch_size or config.batch_size,
+        )
+
     # Create hybrid data loader
     data_loader = _data_loader.create_hybrid_data_loader(
         config,
@@ -345,8 +538,20 @@ def main(args: _config.OnlineDaggerTrainConfig):
         fps=online_config.fps,
         features=online_config.features,
         online_require_control_flag_one=online_config.online_require_control_flag_one,
+        residual_model_def=train_state.model_def if getattr(config.model, "residual_policy_in_use", False) else None,
+        residual_model_state=train_state.params if getattr(config.model, "residual_policy_in_use", False) else None,
+        residual_mesh=mesh if getattr(config.model, "residual_policy_in_use", False) else None,
+        residual_target_cache_key=residual_target_cache_key,
+        residual_target_cache_dir=online_config.residual_target_cache_dir,
+        residual_target_num_steps=online_config.residual_target_num_steps,
+        residual_target_batch_size=online_config.residual_target_batch_size,
     )
-    data_iter = iter(data_loader)
+    data_config = data_loader.data_config()
+    _jax_debug.configure_action_normalization(
+        data_config.norm_stats,
+        use_quantiles=data_config.use_quantile_norm,
+    )
+    data_iter = _PrefetchIterator(data_loader, args.prefetch_batches)
     batch_with_flags = next(data_iter)
 
     # Unpack batch (observation, actions, is_online)
@@ -360,11 +565,11 @@ def main(args: _config.OnlineDaggerTrainConfig):
     logging.info(f"Initialized hybrid data loader:\n{training_utils.array_tree_to_info(batch)}")
 
     # Log images from first batch
-    images_to_log = [
-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
-        for i in range(min(5, len(next(iter(batch[0].images.values())))))
-    ]
-    wandb.log({"camera_views": images_to_log}, step=0)
+    # images_to_log = [
+    #     wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
+    #     for i in range(min(5, len(next(iter(batch[0].images.values())))))
+    # ]
+    # wandb.log({"camera_views": images_to_log}, step=0)
 
     # Initialize data fetcher
     data_fetcher = OnlineDataFetcher(
@@ -402,18 +607,6 @@ def main(args: _config.OnlineDaggerTrainConfig):
         else:
             logging.warning(f"Inference server at {online_config.inference_server_url} is not reachable")
 
-    train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
-    train_state = maybe_copy_reactive_expert_params(
-        train_state,
-        enabled=(
-            config.copy_reactive_from_action_expert
-            and not resuming
-            and not getattr(config.model, "residual_policy_in_use", False)
-        ),
-    )
-    jax.block_until_ready(train_state)
-    logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
-
     if resuming:
         train_state = _checkpoints.restore_state(
             checkpoint_manager,
@@ -423,9 +616,11 @@ def main(args: _config.OnlineDaggerTrainConfig):
         )
 
     ptrain_step = jax.jit(
-        functools.partial(train_step, config),
+        functools.partial(train_step_with_per_sample_loss, config),
         in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
-        out_shardings=(train_state_sharding, replicated_sharding),
+        # Per-sample losses follow the batch sharding; replicating them would add
+        # a cross-device collective to every step just for adaptive sampling.
+        out_shardings=(train_state_sharding, replicated_sharding, data_sharding),
         donate_argnums=(1,),
     )
 
@@ -452,17 +647,29 @@ def main(args: _config.OnlineDaggerTrainConfig):
         if step > 0 and step % online_config.fetch_interval == 0:
             new_episodes = data_fetcher.fetch_new_episodes()
             if new_episodes:
-                hybrid_dataset.append_episodes(new_episodes, task=online_config.task_description)
+                hybrid_dataset.append_episodes(
+                    new_episodes,
+                    task=online_config.task_description,
+                    residual_model_state=(
+                        train_state.params
+                        if getattr(config.model, "residual_policy_in_use", False)
+                        else None
+                    ),
+                )
                 logging.info(f"Added {len(new_episodes)} new episodes at step {step}")
 
         with sharding.set_mesh(mesh):
-            train_state, info = ptrain_step(train_rng, train_state, batch)
+            train_state, info, per_sample_loss = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
 
-        # Update adaptive sampler weights based on loss
-        if is_online is not None:
-            loss_value = float(jax.device_get(info["loss"]))
+        # Update adaptive sampler weights periodically. Converting per-sample loss
+        # and source flags to NumPy synchronizes the device, so doing it every step
+        # can leave the accelerator idle while the host updates the sampler.
+        if is_online is not None and (
+            step % online_config.sampler_update_interval == 0 or step == config.num_train_steps - 1
+        ):
             is_online_np = np.array(jax.device_get(is_online))
+            per_sample_loss_np = np.asarray(jax.device_get(per_sample_loss))
 
             # Update sampler with average losses
             n_online = int(np.sum(is_online_np))
@@ -477,9 +684,13 @@ def main(args: _config.OnlineDaggerTrainConfig):
                 total_sampled_online_batches += 1
 
             if n_online > 0:
-                hybrid_dataset.adaptive_sampler.add_loss(loss_value, is_online=True)
+                hybrid_dataset.adaptive_sampler.add_loss(
+                    float(np.mean(per_sample_loss_np[is_online_np])), is_online=True
+                )
             if n_offline > 0:
-                hybrid_dataset.adaptive_sampler.add_loss(loss_value, is_online=False)
+                hybrid_dataset.adaptive_sampler.add_loss(
+                    float(np.mean(per_sample_loss_np[~is_online_np])), is_online=False
+                )
 
             hybrid_dataset.adaptive_sampler.update_weights()
 
@@ -510,7 +721,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
                 }
             )
 
-            info_str = ", ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in reduced_info.items())
+            info_str = ", ".join(
+                f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in reduced_info.items()
+            )
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
             infos = []
@@ -571,6 +784,8 @@ def main(args: _config.OnlineDaggerTrainConfig):
                     logging.info(f"Checkpoint synced successfully at step {step}")
                 else:
                     logging.warning(f"Failed to sync checkpoint at step {step}")
+
+    data_iter.close()
 
     # Clean up checkpoint sync
     if checkpoint_sync is not None:

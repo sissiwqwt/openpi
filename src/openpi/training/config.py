@@ -927,8 +927,26 @@ class OnlineDaggerTrainConfig:
     # Path to a checkpoint to initialize model weights from (e.g., "./checkpoints/<config>/<exp>/<step>/params")
     # If not provided, uses the weight_loader defined in the base config
     init_checkpoint: str | None = None
+    # Set only when init_checkpoint contains residual parameters without the frozen base policy.
+    init_checkpoint_is_residual: bool = False
+    # Residual-policy base checkpoint. The path points to a checkpoint `params` directory.
+    base_init_checkpoint: str | None = None
+    # Residual-policy checkpoint containing the trainable residual parameters.
+    residual_init_checkpoint: str | None = None
     # Override checkpoint save frequency (in training steps). If None, use base config value.
     save_interval: int | None = None
+    # Override metric logging frequency. If None, use the base config value.
+    log_interval: int | None = None
+    # Override the total number of steps. Useful for smoke tests and bounded resume checks.
+    num_train_steps: int | None = None
+    # Override global batch size. Increase this when GPU memory allows to raise per-device work.
+    batch_size: int | None = None
+    # Optional directory for residual target sidecar caches. Defaults to a hidden directory next to the offline dataset.
+    residual_target_cache_dir: str | None = None
+    # Number of base-policy diffusion steps used when generating residual targets.
+    residual_target_num_steps: int = 10
+    # Batch size used by the one-time/online base-policy rollout cache builder.
+    residual_target_batch_size: int | None = None
 
     # Data cloud endpoint for fetching new episodes
     datacloud_endpoint: str = "http://127.0.0.1:8083"
@@ -938,6 +956,10 @@ class OnlineDaggerTrainConfig:
     query_filter: dict = dataclasses.field(default_factory=dict)
     # Fetch new data every N training steps
     fetch_interval: int = 1
+    # Prepare this many batches in a background thread while the current step runs.
+    prefetch_batches: int = 2
+    # Update adaptive-sampler losses at this interval to avoid a device-to-host sync every step.
+    sampler_update_interval: int = 10
     # Local LeRobot support added by zimo wen: each immediate child is treated as one dataset source.
     local_lerobot_data_root: str = ""
 
@@ -1181,6 +1203,43 @@ _CONFIGS = [
         num_train_steps=30_000,
         keep_period=500,
         fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_iPhoneSingle_towelv13_100_residual",
+        model=pi05_residual,
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/towel_v13_100",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+            # Reuse the normalization statistics from the existing towelv13
+            # reactive run.  The historical asset id omits the repo underscore.
+            assets=AssetsConfig(
+                assets_dir="/mnt/data/users/wendi/openpi/checkpoints/"
+                "pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/assets",
+                asset_id="flexiv/towelv13_100",
+            ),
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/home/wendi/Desktop/openpi/checkpoints/"
+            "pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params"
+        ),
+        copy_reactive_from_action_expert=False,
+        freeze_filter=pi05_residual.get_freeze_filter(),
+        num_train_steps=30_000,
+        keep_period=500,
+        # Residual training freezes the large base model. Replicate it across
+        # data-parallel devices to avoid FSDP all-gathers for every train step.
+        fsdp_devices=1,
+        online_use_wrench=True,
     ),
     TrainConfig(
         name="pi05_iPhoneSingle_towelv12_50_tdk_reactive", # change config name here

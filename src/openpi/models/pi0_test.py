@@ -85,3 +85,94 @@ def test_residual_cross_attn_mask():
         prefix_mask, jnp.array([False]), action_horizon=4
     )
     assert no_wrench_mask[0, 0, 3].tolist() == [True, True, False, False, False, False, False]
+
+
+def test_residual_wrench_gru_is_causal():
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    model = config.create(jax.random.key(0))
+    wrench = jnp.arange(24, dtype=jnp.float32).reshape(1, 4, 6) / 10
+    future_changed = wrench.at[:, 3, :].add(1_000)
+
+    memory = model.residual_policy.wrench_gru(wrench)
+    changed_memory = model.residual_policy.wrench_gru(future_changed)
+
+    assert jnp.array_equal(memory[:, :3], changed_memory[:, :3])
+    assert not jnp.array_equal(memory[:, 3], changed_memory[:, 3])
+
+
+def test_residual_action_is_causal_with_respect_to_wrench():
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    model = config.create(jax.random.key(0))
+    core = model.residual_policy.core
+    core.action_out_proj["kernel"].value = jax.random.normal(
+        jax.random.key(1), core.action_out_proj["kernel"].value.shape
+    )
+    cross_out = core.cross_attn["cross_attn_vec_einsum"]["w"]
+    cross_out.value = jax.random.normal(jax.random.key(4), cross_out.value.shape)
+
+    prefix_width = core.prefix_proj["kernel"].value.shape[0]
+    prefix = jax.random.normal(jax.random.key(2), (1, 3, prefix_width))
+    prefix_mask = jnp.array([[True, True, False]])
+    wrench = jnp.arange(24, dtype=jnp.float32).reshape(1, 4, 6) / 10
+    future_changed = wrench.at[:, 3, :].add(1_000)
+    noisy_actions = jax.random.normal(jax.random.key(3), (1, 4, config.action_dim))
+    timestep = jnp.array([0.5])
+
+    def residual_actions(wrench_sequence):
+        memory = model.residual_policy.wrench_gru(wrench_sequence)
+        return core(
+            prefix,
+            prefix_mask,
+            memory,
+            jnp.array([True]),
+            noisy_actions,
+            timestep,
+        )
+
+    actions = residual_actions(wrench)
+    changed_actions = residual_actions(future_changed)
+
+    assert jnp.array_equal(actions[:, :3], changed_actions[:, :3])
+    assert not jnp.array_equal(actions[:, 3], changed_actions[:, 3])
+
+
+def test_residual_loss_uses_flow_matching_velocity_target():
+    key = jax.random.key(11)
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    model = config.create(key)
+    actions = jnp.ones((1, config.action_horizon, config.action_dim), dtype=jnp.float32)
+    observation = config.fake_obs(1)
+
+    # The residual output projection is zero initialized, so the first loss is
+    # exactly the squared flow-matching velocity target, noise - residual_target.
+    loss = model.compute_loss(key, observation, actions)
+    _, noise_rng, _ = jax.random.split(key, 3)
+    expected = jnp.mean(jnp.square(jax.random.normal(noise_rng, actions.shape) - actions), axis=-1)
+    assert jnp.allclose(loss, expected)

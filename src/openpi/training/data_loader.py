@@ -3,6 +3,7 @@ import logging
 import multiprocessing
 import os
 import shutil
+import threading
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
@@ -18,6 +19,7 @@ import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 from openpi.training.online_data_fetcher import AdaptiveSampler
+import openpi.training.residual_target_cache as _residual_targets
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -263,7 +265,11 @@ def create_data_loader(
             skip_norm_stats=skip_norm_stats,
             framework=framework,
         )
-    action_horizon = config.model.async_action_horizon if getattr(config.model, 'async_action_horizon', -1) > 0 else config.model.action_horizon
+    action_horizon = (
+        config.model.async_action_horizon
+        if getattr(config.model, "async_action_horizon", -1) > 0
+        else config.model.action_horizon
+    )
     return create_torch_data_loader(
         data_config,
         model_config=config.model,
@@ -587,6 +593,10 @@ class HybridDataset(Dataset):
         fps: int = 10,
         features: dict | None = None,
         online_require_control_flag_one: bool = False,
+        residual_target_builder: _residual_targets.ResidualTargetBuilder | None = None,
+        residual_model_state: typing.Any | None = None,
+        residual_cache_key: str = "",
+        residual_cache_dir: str | None = None,
         seed: int = 0,
     ):
         self._offline_repo_id = offline_repo_id
@@ -595,6 +605,7 @@ class HybridDataset(Dataset):
         self._action_sequence_keys = ("actions",)
         self._prompt_from_task = prompt_from_task
         self._rng = np.random.default_rng(seed)
+        self._lock = threading.RLock()
 
         # Load offline dataset
         offline_meta = LeRobotDatasetMetadata(offline_repo_id)
@@ -652,6 +663,27 @@ class HybridDataset(Dataset):
         )
 
         self._online_episodes_count = 0
+        self._residual_target_builder = residual_target_builder
+        self._offline_residual_targets: np.ndarray | None = None
+        self._online_residual_targets: list[np.ndarray] | None = None
+        if residual_target_builder is not None:
+            if residual_model_state is None:
+                raise ValueError("residual_model_state is required when residual target caching is enabled.")
+            if not residual_cache_key:
+                raise ValueError("residual_cache_key is required when residual target caching is enabled.")
+            cache_path = _residual_targets.get_cache_path(
+                self._offline_dataset.root,
+                residual_cache_key,
+                residual_cache_dir,
+            )
+            self._offline_residual_targets = residual_target_builder.load_or_build(
+                cache_path,
+                residual_model_state,
+                self._get_offline_item,
+                self.offline_len,
+                source_name=f"offline:{offline_repo_id}",
+            )
+            self._online_residual_targets = []
 
     def _get_features_from_offline_dataset(self) -> dict:
         """Extract features configuration from offline dataset metadata."""
@@ -669,7 +701,39 @@ class HybridDataset(Dataset):
             item.pop(key, None)
         return item
 
-    def append_episodes(self, episodes_data: list[dict[str, np.ndarray]], task: str = "") -> None:
+    def _get_offline_item(self, idx: int) -> dict:
+        item = self._drop_wrench_keys(self._offline_dataset[idx])
+        if self._prompt_from_task and self._offline_tasks:
+            item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
+        return item
+
+    def _get_online_item_by_actual_index(self, idx: int) -> dict:
+        item = self._online_dataset[idx]
+        if self._prompt_from_task and self._offline_tasks:
+            item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
+        return item
+
+    def append_episodes(
+        self,
+        episodes_data: list[dict[str, np.ndarray]],
+        task: str = "",
+        *,
+        residual_model_state: typing.Any | None = None,
+    ) -> None:
+        with self._lock:
+            self._append_episodes(
+                episodes_data,
+                task=task,
+                residual_model_state=residual_model_state,
+            )
+
+    def _append_episodes(
+        self,
+        episodes_data: list[dict[str, np.ndarray]],
+        task: str = "",
+        *,
+        residual_model_state: typing.Any | None = None,
+    ) -> None:
         """
         Append new episodes to the online dataset.
 
@@ -678,6 +742,7 @@ class HybridDataset(Dataset):
                           arrays for each key with shape (T, ...)
             task: Task description for these episodes
         """
+        old_online_frame_count = len(self._online_dataset)
         for episode_data in episodes_data:
             num_frames = None
             for key in self._features:
@@ -707,9 +772,36 @@ class HybridDataset(Dataset):
         self._online_dataset.episode_data_index = get_episode_data_index(
             self._online_dataset.meta.episodes, self._online_dataset.episodes
         )
+
+        new_online_frame_count = len(self._online_dataset)
+        if self._residual_target_builder is not None and new_online_frame_count > old_online_frame_count:
+            if residual_model_state is None:
+                raise ValueError(
+                    "residual_model_state is required when appending episodes to a residual target dataset."
+                )
+            if self._online_residual_targets is None or len(self._online_residual_targets) != old_online_frame_count:
+                raise RuntimeError("Online residual target cache is not aligned with the online dataset.")
+            new_targets = self._residual_target_builder.build(
+                residual_model_state,
+                self._get_online_item_by_actual_index,
+                range(old_online_frame_count, new_online_frame_count),
+                source_name=f"online:{self._online_repo_id}",
+            )
+            self._online_residual_targets.extend(new_targets)
+
         self._refresh_valid_online_indices()
 
-        logging.info(f"Online dataset updated: {self._online_episodes_count} episodes, {len(self._online_dataset)} samples")
+        logging.info(
+            "Online dataset updated: %d episodes, %d samples",
+            self._online_episodes_count,
+            len(self._online_dataset),
+        )
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Serialize batch reads with online dataset appends."""
+
+        return self._lock
 
     def _prepare_feature_value_for_storage(self, feature_name: str, value: np.ndarray) -> np.ndarray:
         """Normalize feature layout before writing a new online frame.
@@ -780,11 +872,31 @@ class HybridDataset(Dataset):
         if self.online_len == 0:
             raise IndexError("Online dataset is empty.")
 
-        if not self._online_require_control_flag_one:
-            return self._online_dataset[idx % self.online_len]
+        actual_idx = self._resolve_online_index(idx)
+        item = self._get_online_item_by_actual_index(actual_idx)
+        if self._online_require_control_flag_one:
+            item = self._drop_control_flag_key(item)
+        return item
 
-        actual_idx = self._valid_online_indices[idx % self.online_len]
-        return self._drop_control_flag_key(self._online_dataset[actual_idx])
+    def _resolve_online_index(self, idx: int) -> int:
+        if self._online_require_control_flag_one:
+            return self._valid_online_indices[idx % self.online_len]
+        return idx % len(self._online_dataset)
+
+    def get_residual_target(self, is_online: bool, idx: int) -> np.ndarray:
+        if self._residual_target_builder is None:
+            raise RuntimeError("Residual targets are not configured for this dataset.")
+        if is_online:
+            if self.online_len == 0 or self._online_residual_targets is None:
+                raise IndexError("Online residual targets are not available.")
+            return self._online_residual_targets[self._resolve_online_index(idx)]
+        if self._offline_residual_targets is None:
+            raise IndexError("Offline residual targets are not available.")
+        return self._offline_residual_targets[idx % self.offline_len]
+
+    @property
+    def has_residual_targets(self) -> bool:
+        return self._residual_target_builder is not None
 
     @property
     def offline_len(self) -> int:
@@ -801,18 +913,13 @@ class HybridDataset(Dataset):
         """Standard getitem - uses unified indexing across both datasets."""
         idx = index.__index__()
         if idx < self.offline_len:
-            item = self._offline_dataset[idx]
-            item = self._drop_wrench_keys(item)
+            item = self._get_offline_item(idx)
         else:
             online_idx = idx - self.offline_len
             if online_idx < self.online_len:
                 item = self._get_filtered_online_item(online_idx)
             else:
-                item = self._offline_dataset[idx % self.offline_len]
-                item = self._drop_wrench_keys(item)
-
-        if self._prompt_from_task and self._offline_tasks:
-            item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
+                item = self._get_offline_item(idx % self.offline_len)
 
         return item
 
@@ -821,11 +928,7 @@ class HybridDataset(Dataset):
         if is_online and self.online_len > 0:
             item = self._get_filtered_online_item(idx)
         else:
-            item = self._offline_dataset[idx % self.offline_len]
-            item = self._drop_wrench_keys(item)
-
-        if self._prompt_from_task and self._offline_tasks:
-            item = _transforms.PromptFromLeRobotTask(self._offline_tasks)(item)
+            item = self._get_offline_item(idx % self.offline_len)
 
         return item
 
@@ -923,30 +1026,39 @@ class HybridDataLoader:
             if self._num_batches is not None and num_items >= self._num_batches:
                 return
 
-            # Sample batch indices using adaptive sampling
-            batch_indices = self._dataset.sample_batch_indices(self._local_batch_size, replace=False)
+            # Keep reads and online appends mutually exclusive. The producer thread
+            # may be preparing a batch while the training loop ingests new episodes.
+            with self._dataset.lock:
+                # Sample batch indices using adaptive sampling
+                batch_indices = self._dataset.sample_batch_indices(self._local_batch_size, replace=False)
 
-            # Collect batch data and track sources
-            batch_data = []
-            batch_is_online = []
-            wrench_mask = []
-            for is_online, idx in batch_indices:
-                item = self._dataset.get_item_by_source(is_online, idx)
-                item = self._transform(item)
-                if item.get("wrench") is None:
-                    item["wrench"] = np.zeros((item["actions"].shape[0], 6), dtype=np.float32)
-                    wrench_mask.append(False)
-                else:
-                    wrench_mask.append(True)
-                batch_data.append(item)
-                batch_is_online.append(is_online)
+                # Collect batch data and track sources
+                batch_data = []
+                batch_is_online = []
+                wrench_mask = []
+                for is_online, idx in batch_indices:
+                    item = self._dataset.get_item_by_source(is_online, idx)
+                    item = self._transform(item)
+                    if self._dataset.has_residual_targets:
+                        # Residual targets are already in the post-transform normalized action space.
+                        item["actions"] = np.asarray(
+                            self._dataset.get_residual_target(is_online, idx), dtype=np.float32
+                        )
+                    if item.get("wrench") is None:
+                        item["wrench"] = np.zeros((item["actions"].shape[0], 6), dtype=np.float32)
+                        wrench_mask.append(False)
+                    else:
+                        wrench_mask.append(True)
+                    batch_data.append(item)
+                    batch_is_online.append(is_online)
 
-            # Stack batch
-            batch = jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *batch_data)
-            batch["_is_online"] = np.array(batch_is_online, dtype=np.bool_)
-            batch["wrench_mask"] = np.array(wrench_mask, dtype=np.bool_)
+                # Stack batch
+                batch = jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *batch_data)
+                batch["_is_online"] = np.array(batch_is_online, dtype=np.bool_)
+                batch["wrench_mask"] = np.array(wrench_mask, dtype=np.bool_)
+                batch = jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
             num_items += 1
-            yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
+            yield batch
 
     @property
     def dataset(self) -> HybridDataset:
@@ -995,6 +1107,13 @@ def create_hybrid_data_loader(
     fps: int = 10,
     features: dict | None = None,
     online_require_control_flag_one: bool = False,
+    residual_model_def: typing.Any | None = None,
+    residual_model_state: typing.Any | None = None,
+    residual_mesh: jax.sharding.Mesh | None = None,
+    residual_target_cache_key: str = "",
+    residual_target_cache_dir: str | None = None,
+    residual_target_num_steps: int = 10,
+    residual_target_batch_size: int | None = None,
 ) -> HybridDataLoaderImpl:
     """
     Create a hybrid data loader for online DAgger training.
@@ -1017,7 +1136,9 @@ def create_hybrid_data_loader(
     logging.info(f"Creating hybrid data loader with offline repo: {data_config.repo_id}, online repo: {online_repo_id}")
 
     action_horizon = (
-        config.model.async_action_horizon if getattr(config.model, "async_action_horizon", -1) > 0 else config.model.action_horizon
+        config.model.async_action_horizon
+        if getattr(config.model, "async_action_horizon", -1) > 0
+        else config.model.action_horizon
     )
 
     # Create hybrid dataset
@@ -1026,6 +1147,45 @@ def create_hybrid_data_loader(
         online_action_sequence_keys.append("left_wrench")
     if online_require_control_flag_one:
         online_action_sequence_keys.append(CONTROL_FLAG_FEATURE_NAME)
+
+    # Get normalization stats and transforms before creating the cache builder. Residual targets are computed after
+    # these transforms so that they use the exact same action coordinate system as the residual model.
+    norm_stats = {}
+    if data_config.repo_id != "fake":
+        if data_config.norm_stats is None:
+            raise ValueError(
+                "Normalization stats not found. "
+                "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
+            )
+        norm_stats = data_config.norm_stats
+
+    transforms = [
+        *data_config.repack_transforms.inputs,
+        *data_config.data_transforms.inputs,
+        _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+        *data_config.model_transforms.inputs,
+    ]
+
+    residual_target_builder = None
+    if getattr(config.model, "residual_policy_in_use", False):
+        if residual_model_def is None or residual_model_state is None:
+            raise ValueError("Residual target generation requires residual_model_def and residual_model_state.")
+        if not residual_target_cache_key:
+            raise ValueError("Residual target generation requires residual_target_cache_key.")
+        rollout = _residual_targets.BaseActionRollout(
+            residual_model_def,
+            mesh=residual_mesh,
+            input_sharding=sharding,
+            num_steps=residual_target_num_steps,
+            seed=config.seed,
+        )
+        residual_target_builder = _residual_targets.ResidualTargetBuilder(
+            _transforms.compose(transforms),
+            rollout,
+            batch_size=residual_target_batch_size or config.batch_size,
+            action_horizon=action_horizon,
+            action_dim=config.model.action_dim,
+        )
 
     dataset = HybridDataset(
         offline_repo_id=data_config.repo_id,
@@ -1043,26 +1203,12 @@ def create_hybrid_data_loader(
         fps=fps,
         features=features,
         online_require_control_flag_one=online_require_control_flag_one,
+        residual_target_builder=residual_target_builder,
+        residual_model_state=residual_model_state,
+        residual_cache_key=residual_target_cache_key,
+        residual_cache_dir=residual_target_cache_dir,
         seed=config.seed,
     )
-
-    # Get normalization stats
-    norm_stats = {}
-    if data_config.repo_id != "fake":
-        if data_config.norm_stats is None:
-            raise ValueError(
-                "Normalization stats not found. "
-                "Make sure to run `scripts/compute_norm_stats.py --config-name=<your-config>`."
-            )
-        norm_stats = data_config.norm_stats
-
-    # Build transforms
-    transforms = [
-        *data_config.repack_transforms.inputs,
-        *data_config.data_transforms.inputs,
-        _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
-        *data_config.model_transforms.inputs,
-    ]
 
     local_batch_size = config.batch_size // jax.process_count()
     logging.info(f"Hybrid data loader local_batch_size: {local_batch_size}")

@@ -25,7 +25,7 @@ def test_pi0_model():
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
 
 
-def test_pi0_residual_policy_model():
+def test_pi0_residual_policy_model(monkeypatch):
     key = jax.random.key(0)
     config = pi0_config.Pi0Config(
         pi05=True,
@@ -42,19 +42,20 @@ def test_pi0_residual_policy_model():
     batch_size = 2
     obs, act = config.fake_obs(batch_size), config.fake_act(batch_size)
 
-    loss = nnx_utils.module_jit(model.compute_loss)(key, obs, act)
+    def fail_base_rollout(*args, **kwargs):
+        raise AssertionError("Residual training must use precomputed targets, not base rollout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(model), "_sample_base_actions_with_prefix", fail_base_rollout)
+        loss = nnx_utils.module_jit(model.compute_loss)(key, obs, act)
     assert loss.shape == (batch_size, config.action_horizon)
 
     actions = nnx_utils.module_jit(model.sample_actions)(key, obs, num_steps=2)
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
 
-    base_rng, _ = jax.random.split(key)
-    base_actions, _, _ = model._sample_base_actions_with_prefix(
-        base_rng,
-        _model.preprocess_observation(None, obs, train=False),
-        num_steps=2,
-    )
-    assert bool(jnp.allclose(actions, base_actions, atol=1e-4))
+    # Residual flow matching starts its own stream from Gaussian noise, so an
+    # untrained residual head is not expected to reproduce the base action yet.
+    assert bool(jnp.all(jnp.isfinite(actions)))
 
 
 def test_pi0_lora_model():

@@ -1,10 +1,26 @@
+import os
+from pathlib import Path
+
 import flax.linen as nn
 import flax.nnx.bridge as nnx_bridge
 import jax
 import jax.numpy as jnp
+import numpy as np
+from PIL import Image
 
 import openpi.models.gemma as _gemma
 from openpi.shared import array_typing as at
+import openpi.shared.jax_debug as _jax_debug
+
+_MASK_IMAGE_PATH = Path(os.environ.get("OPENPI_RESIDUAL_CROSS_ATTN_MASK_PATH", "residual_cross_attn_mask.png"))
+
+
+def _save_residual_cross_attn_mask(mask: np.ndarray) -> None:
+    """Save one residual cross-attention mask received from a JAX callback."""
+
+    _MASK_IMAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    image_array = np.where(np.asarray(mask, dtype=bool), 0, 255).astype(np.uint8)
+    Image.fromarray(image_array, mode="L").save(_MASK_IMAGE_PATH)
 
 
 def make_residual_cross_attn_mask(prefix_mask, wrench_mask, action_horizon: int):
@@ -17,7 +33,10 @@ def make_residual_cross_attn_mask(prefix_mask, wrench_mask, action_horizon: int)
     wrench_attn = wrench_idx <= action_idx
     wrench_attn = jnp.broadcast_to(wrench_attn[None, :, :], (prefix_mask.shape[0], action_horizon, action_horizon))
     wrench_attn = jnp.logical_and(wrench_attn, wrench_mask[:, None, None])
-    return jnp.concatenate([prefix_attn, wrench_attn], axis=-1)[:, None, :, :]
+    cross_attn_mask = jnp.concatenate([prefix_attn, wrench_attn], axis=-1)[:, None, :, :]
+    if _jax_debug.enabled():
+        jax.debug.callback(_save_residual_cross_attn_mask, cross_attn_mask[0, 0])
+    return cross_attn_mask
 
 
 def _posemb_sincos(pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float):
