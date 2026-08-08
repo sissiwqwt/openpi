@@ -1,7 +1,11 @@
+from flax import traverse_util
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 
+import openpi.models.pi0_config as _pi0_config
+from openpi.models import pi0 as _pi0
+from openpi.models.pi0 import save_attn_mask
 from openpi.models import residual_policy as _residual_policy
 import openpi.models.gemma as _gemma
 from openpi.models.gru import GRUNetwork
@@ -143,6 +147,50 @@ def test_residual_state_update_only_touches_residual_subtree():
     assert base_before.keys() == base_after.keys()
     for key in base_before:
         assert jnp.array_equal(base_before[key].value, base_after[key].value)
+
+
+def test_residual_policy_submodule_helper_uses_matching_paths():
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    residual_model = nnx.Dict(residual_policy=_pi0.create_residual_policy_submodule(config, nnx.Rngs(jax.random.key(0))))
+    flat_state = nnx.state(residual_model).to_pure_dict()
+    flat_state = traverse_util.flatten_dict(flat_state, sep="/")
+
+    assert flat_state
+    assert all(path.startswith("residual_policy/") for path in flat_state)
+
+
+def test_residual_params_can_fill_abstract_model_residual_subtree():
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    concrete_model = config.create(jax.random.key(0))
+    residual_filter = nnx.All(nnx.Param, nnx_utils.PathRegex(".*residual_policy.*"))
+    residual_params = nnx.state(concrete_model).filter(residual_filter).to_pure_dict()
+
+    abstract_model = nnx.eval_shape(config.create, jax.random.key(1))
+    _, abstract_state = nnx.split(abstract_model)
+    abstract_state.replace_by_pure_dict(residual_params)
+
+    flat_state = traverse_util.flatten_dict(abstract_state.to_pure_dict(), sep="/")
+    residual_missing = [path for path, value in flat_state.items() if path.startswith("residual_policy/") and isinstance(value, jax.ShapeDtypeStruct)]
+
+    assert not residual_missing
 
 
 def test_residual_cross_attn_mask():
