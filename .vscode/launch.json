@@ -33,6 +33,57 @@
             "args": [ //computing norm args
                 "--config-name", "pi05_place1106"
             ],
+        },
+        {
+            "name": "Residual online training (debugpy)",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "program": "${workspaceFolder}/scripts/train_online_dagger.py",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "subProcess": false,
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+                "OPENPI_JAX_DEBUG": "1",
+                "OPENPI_JAX_DEBUG_BREAK": "0",
+                "OPENPI_JAX_DEBUG_TAGS": "residual/base_actions,residual/targets,residual/prediction,train/metrics",
+                "JAX_DEBUG_NANS": "1",
+                "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.95",
+                "PYTHONUNBUFFERED": "1",
+                "OPENPI_RESIDUAL_CROSS_ATTN_MASK_PATH": "/home/wendi/Desktop/openpi/residual_cross_attn_mask.png"
+            },
+            "args": [
+                "--config-name", "pi05_iPhoneSingle_towelv13_100_residual",
+                "--exp-name", "towelv13_100_residual_online_manual_20260806",
+                "--base-init-checkpoint", "/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params",
+                "--overwrite",
+                "--datacloud-endpoint", "",
+                "--identifier", "",
+                "--local-lerobot-data-root", "/home/wendi/.cache/huggingface/lerobot/flexiv/towelv13_100_online_local",
+                "--online-repo-id", "flexiv/towelv13_100_residual_online_manual",
+                "--fetch-interval", "1",
+                "--robot-type", "single_iphone_flexiv",
+                "--fps", "10",
+                "--task-description", "Fold the towel twice into a triangle.",
+                "--online-use-wrench",
+                "--save-interval", "100",
+                "--log-interval", "5",
+                "--prefetch-batches", "2",
+                "--sampler-update-interval", "10"
+            ]
+        },
+        {
+            "name": "Python: Attach to debugpy (56788)",
+            "type": "debugpy",
+            "request": "attach",
+            "connect": {
+                "host": "127.0.0.1",
+                "port": 56788
+            },
+            "cwd": "${workspaceFolder}",
+            "justMyCode": false
         }
     ]
 }

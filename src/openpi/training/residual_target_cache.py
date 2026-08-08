@@ -1,11 +1,8 @@
 from collections.abc import Callable, Sequence
 import contextlib
-import hashlib
 import logging
-import os
-from pathlib import Path
 import time
-from typing import Any, Protocol
+from typing import Protocol
 
 import flax.nnx as nnx
 import jax
@@ -15,7 +12,7 @@ import numpy as np
 import openpi.models.model as _model
 import openpi.training.sharding as _sharding
 
-_CACHE_VERSION = 1
+CONTROL_FLAG_FEATURE_NAME = "control_flag"
 
 
 class BaseActionRolloutFn(Protocol):
@@ -64,7 +61,7 @@ class BaseActionRollout:
 
 
 class ResidualTargetBuilder:
-    """Build normalized residual action chunks from transformed dataset samples."""
+    """Build normalized online residual targets at human-intervention timesteps."""
 
     def __init__(
         self,
@@ -74,6 +71,8 @@ class ResidualTargetBuilder:
         batch_size: int,
         action_horizon: int,
         action_dim: int,
+        action_scale: Sequence[float] | None = None,
+        intervention_value: float = -1.0,
     ):
         if batch_size <= 0:
             raise ValueError("Residual target batch size must be positive.")
@@ -81,12 +80,25 @@ class ResidualTargetBuilder:
         self._rollout = rollout
         self._batch_size = batch_size
         self._target_shape = (action_horizon, action_dim)
+        self._action_scale = np.asarray(action_scale if action_scale is not None else (1.0,), dtype=np.float32)
+        if self._action_scale.ndim != 1 or not 0 < self._action_scale.size <= action_dim:
+            raise ValueError(
+                f"Residual action scale has shape {self._action_scale.shape}; expected 1 to {action_dim} values."
+            )
+        if np.any(self._action_scale <= 0):
+            raise ValueError("Residual action scale values must be positive.")
+        self._action_scale = np.pad(
+            self._action_scale,
+            (0, action_dim - self._action_scale.size),
+            constant_values=1.0,
+        )
+        self._intervention_value = intervention_value
 
     @property
     def target_shape(self) -> tuple[int, int]:
         return self._target_shape
 
-    def build(
+    def build_online(
         self,
         model_state: nnx.State,
         item_getter: Callable[[int], dict],
@@ -97,12 +109,13 @@ class ResidualTargetBuilder:
     ) -> np.ndarray:
         num_items = len(indices)
         if destination is None:
-            destination = np.empty((num_items, *self._target_shape), dtype=np.float32)
+            destination = np.zeros((num_items, *self._target_shape), dtype=np.float32)
         if destination.shape != (num_items, *self._target_shape):
             raise ValueError(
                 f"Residual target destination has shape {destination.shape}; "
                 f"expected {(num_items, *self._target_shape)}."
             )
+        destination.fill(0.0)
         if num_items == 0:
             return destination
 
@@ -110,10 +123,18 @@ class ResidualTargetBuilder:
         total_batches = (num_items + self._batch_size - 1) // self._batch_size
         for batch_number, start in enumerate(range(0, num_items, self._batch_size), start=1):
             stop = min(start + self._batch_size, num_items)
-            items = [self._prepare_item(item_getter(int(indices[offset]))) for offset in range(start, stop)]
+            prepared = [self._prepare_online_item(item_getter(int(indices[offset]))) for offset in range(start, stop)]
+            intervention_items = [(item, mask) for item, mask in prepared if np.any(mask)]
+            if not intervention_items:
+                continue
+
+            items = [item for item, _ in intervention_items]
+            intervention_masks = [mask for _, mask in intervention_items]
             actual_batch_size = len(items)
             if actual_batch_size < self._batch_size:
-                items.extend([items[-1]] * (self._batch_size - actual_batch_size))
+                padding = self._batch_size - actual_batch_size
+                items.extend([items[-1]] * padding)
+                intervention_masks.extend([intervention_masks[-1]] * padding)
 
             batch = jax.tree.map(
                 lambda *values: np.stack([np.asarray(value) for value in values], axis=0),
@@ -125,13 +146,22 @@ class ResidualTargetBuilder:
                 raise ValueError(
                     f"Base rollout returned shape {base_actions.shape}; expected {ground_truth_actions.shape}."
                 )
-            residual_targets = ground_truth_actions - base_actions
-            destination[start:stop] = residual_targets[:actual_batch_size]
+            residual_targets = (ground_truth_actions - base_actions) / self._action_scale
+            residual_targets = np.where(
+                np.asarray(intervention_masks, dtype=np.bool_)[..., None],
+                residual_targets,
+                0.0,
+            )
+            intervention_offset = 0
+            for output_offset, (_, intervention_mask) in enumerate(prepared):
+                if np.any(intervention_mask):
+                    destination[start + output_offset] = residual_targets[intervention_offset]
+                    intervention_offset += 1
 
             if batch_number in (1, total_batches) or batch_number % 10 == 0:
                 elapsed = max(time.monotonic() - started_at, 1e-6)
                 logging.info(
-                    "Residual targets %s: %d/%d samples (%.1f samples/s)",
+                    "Online residual targets %s: %d/%d samples (%.1f samples/s)",
                     source_name,
                     stop,
                     num_items,
@@ -140,56 +170,21 @@ class ResidualTargetBuilder:
 
         return destination
 
-    def load_or_build(
-        self,
-        cache_path: Path,
-        model_state: nnx.State,
-        item_getter: Callable[[int], dict],
-        num_items: int,
-        *,
-        source_name: str,
-    ) -> np.ndarray:
-        expected_shape = (num_items, *self._target_shape)
-        if cache_path.exists():
-            try:
-                cached = np.load(cache_path, mmap_mode="r")
-            except (OSError, ValueError):
-                logging.warning("Ignoring unreadable residual target cache: %s", cache_path)
-            else:
-                if cached.shape == expected_shape and cached.dtype == np.float32:
-                    logging.info("Loaded residual target cache %s with shape %s", cache_path, cached.shape)
-                    return cached
-                logging.warning(
-                    "Ignoring residual target cache %s with shape=%s dtype=%s; expected shape=%s dtype=float32",
-                    cache_path,
-                    cached.shape,
-                    cached.dtype,
-                    expected_shape,
-                )
-
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
-        destination = np.lib.format.open_memmap(temp_path, mode="w+", dtype=np.float32, shape=expected_shape)
-        try:
-            self.build(
-                model_state,
-                item_getter,
-                range(num_items),
-                destination=destination,
-                source_name=source_name,
+    def _prepare_online_item(self, item: dict) -> tuple[dict, np.ndarray]:
+        raw_item = dict(item)
+        control_flag = raw_item.pop(CONTROL_FLAG_FEATURE_NAME, None)
+        if control_flag is None:
+            raise ValueError(
+                f"Online residual target generation requires the {CONTROL_FLAG_FEATURE_NAME!r} feature."
             )
-            destination.flush()
-            del destination
-            os.replace(temp_path, cache_path)
-        except Exception:
-            temp_path.unlink(missing_ok=True)
-            raise
+        control_flag = np.asarray(control_flag, dtype=np.float32).reshape(-1)
+        if control_flag.shape != (self._target_shape[0],):
+            raise ValueError(
+                f"Online control_flag chunk has shape {control_flag.shape}; expected {(self._target_shape[0],)}."
+            )
+        intervention_mask = np.isclose(control_flag, self._intervention_value)
 
-        logging.info("Saved residual target cache to %s", cache_path)
-        return np.load(cache_path, mmap_mode="r")
-
-    def _prepare_item(self, item: dict) -> dict:
-        transformed = self._transform(dict(item))
+        transformed = self._transform(raw_item)
         actions = np.asarray(transformed["actions"])
         if actions.shape != self._target_shape:
             raise ValueError(f"Transformed actions have shape {actions.shape}; expected {self._target_shape}.")
@@ -199,18 +194,8 @@ class ResidualTargetBuilder:
             transformed["wrench_mask"] = np.asarray(0, dtype=np.bool_)
         else:
             transformed["wrench_mask"] = np.asarray(1, dtype=np.bool_)
-        return transformed
+        return transformed, intervention_mask
 
-
-def make_cache_key(*parts: Any) -> str:
-    digest = hashlib.sha256()
-    digest.update(f"openpi-residual-target-cache-v{_CACHE_VERSION}".encode())
-    for part in parts:
-        digest.update(b"\0")
-        digest.update(repr(part).encode())
-    return digest.hexdigest()[:24]
-
-
-def get_cache_path(dataset_root: str | Path, cache_key: str, cache_dir: str | Path | None = None) -> Path:
-    root = Path(cache_dir).expanduser() if cache_dir else Path(dataset_root) / ".openpi_residual_targets"
-    return root / f"{cache_key}.npy"
+    # Kept as a narrow compatibility alias for callers that used the old builder
+    # entry point. It still requires online control flags and never builds offline targets.
+    build = build_online

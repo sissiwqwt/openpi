@@ -594,11 +594,13 @@ class HybridDataset(Dataset):
         features: dict | None = None,
         online_require_control_flag_one: bool = False,
         residual_target_builder: _residual_targets.ResidualTargetBuilder | None = None,
+        # Deprecated compatibility arguments. Residual targets are no longer cached.
         residual_model_state: typing.Any | None = None,
         residual_cache_key: str = "",
         residual_cache_dir: str | None = None,
         seed: int = 0,
     ):
+        del residual_model_state, residual_cache_key, residual_cache_dir
         self._offline_repo_id = offline_repo_id
         self._online_repo_id = online_repo_id
         self._action_horizon = action_horizon
@@ -625,7 +627,9 @@ class HybridDataset(Dataset):
         # Store features from offline dataset or use provided features
         if features is None:
             features = self._get_features_from_offline_dataset()
-        if online_require_control_flag_one and CONTROL_FLAG_FEATURE_NAME not in features:
+        self._residual_target_builder = residual_target_builder
+        self._uses_control_flag = online_require_control_flag_one or residual_target_builder is not None
+        if self._uses_control_flag and CONTROL_FLAG_FEATURE_NAME not in features:
             features = dict(features)
             features[CONTROL_FLAG_FEATURE_NAME] = dict(CONTROL_FLAG_FEATURE_SPEC)
         self._features = features
@@ -663,27 +667,10 @@ class HybridDataset(Dataset):
         )
 
         self._online_episodes_count = 0
-        self._residual_target_builder = residual_target_builder
-        self._offline_residual_targets: np.ndarray | None = None
         self._online_residual_targets: list[np.ndarray] | None = None
         if residual_target_builder is not None:
-            if residual_model_state is None:
-                raise ValueError("residual_model_state is required when residual target caching is enabled.")
-            if not residual_cache_key:
-                raise ValueError("residual_cache_key is required when residual target caching is enabled.")
-            cache_path = _residual_targets.get_cache_path(
-                self._offline_dataset.root,
-                residual_cache_key,
-                residual_cache_dir,
-            )
-            self._offline_residual_targets = residual_target_builder.load_or_build(
-                cache_path,
-                residual_model_state,
-                self._get_offline_item,
-                self.offline_len,
-                source_name=f"offline:{offline_repo_id}",
-            )
             self._online_residual_targets = []
+            self._zero_residual_target = np.zeros(residual_target_builder.target_shape, dtype=np.float32)
 
     def _get_features_from_offline_dataset(self) -> dict:
         """Extract features configuration from offline dataset metadata."""
@@ -744,6 +731,10 @@ class HybridDataset(Dataset):
         """
         old_online_frame_count = len(self._online_dataset)
         for episode_data in episodes_data:
+            if self._residual_target_builder is not None and CONTROL_FLAG_FEATURE_NAME not in episode_data:
+                raise ValueError(
+                    f"Residual online episode is missing required feature {CONTROL_FLAG_FEATURE_NAME!r}."
+                )
             num_frames = None
             for key in self._features:
                 if key in episode_data:
@@ -754,6 +745,12 @@ class HybridDataset(Dataset):
             if num_frames is None:
                 logging.warning("No valid data found in episode, skipping")
                 continue
+            if self._residual_target_builder is not None:
+                control_flag_frames = np.asarray(episode_data[CONTROL_FLAG_FEATURE_NAME])
+                if control_flag_frames.shape[0] != num_frames:
+                    raise ValueError(
+                        f"Online control_flag has {control_flag_frames.shape[0]} frames; expected {num_frames}."
+                    )
 
             for step in range(num_frames):
                 frame_dict = {}
@@ -781,7 +778,7 @@ class HybridDataset(Dataset):
                 )
             if self._online_residual_targets is None or len(self._online_residual_targets) != old_online_frame_count:
                 raise RuntimeError("Online residual target cache is not aligned with the online dataset.")
-            new_targets = self._residual_target_builder.build(
+            new_targets = self._residual_target_builder.build_online(
                 residual_model_state,
                 self._get_online_item_by_actual_index,
                 range(old_online_frame_count, new_online_frame_count),
@@ -874,7 +871,7 @@ class HybridDataset(Dataset):
 
         actual_idx = self._resolve_online_index(idx)
         item = self._get_online_item_by_actual_index(actual_idx)
-        if self._online_require_control_flag_one:
+        if self._uses_control_flag:
             item = self._drop_control_flag_key(item)
         return item
 
@@ -890,9 +887,7 @@ class HybridDataset(Dataset):
             if self.online_len == 0 or self._online_residual_targets is None:
                 raise IndexError("Online residual targets are not available.")
             return self._online_residual_targets[self._resolve_online_index(idx)]
-        if self._offline_residual_targets is None:
-            raise IndexError("Offline residual targets are not available.")
-        return self._offline_residual_targets[idx % self.offline_len]
+        return self._zero_residual_target
 
     @property
     def has_residual_targets(self) -> bool:
@@ -1110,6 +1105,7 @@ def create_hybrid_data_loader(
     residual_model_def: typing.Any | None = None,
     residual_model_state: typing.Any | None = None,
     residual_mesh: jax.sharding.Mesh | None = None,
+    # Deprecated compatibility arguments. Residual targets are generated only for new online episodes.
     residual_target_cache_key: str = "",
     residual_target_cache_dir: str | None = None,
     residual_target_num_steps: int = 10,
@@ -1132,6 +1128,7 @@ def create_hybrid_data_loader(
         fps: FPS for online dataset.
         features: Features configuration for online dataset.
     """
+    del residual_target_cache_key, residual_target_cache_dir
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"Creating hybrid data loader with offline repo: {data_config.repo_id}, online repo: {online_repo_id}")
 
@@ -1145,11 +1142,16 @@ def create_hybrid_data_loader(
     online_action_sequence_keys = ["actions"]
     if config.online_use_wrench:
         online_action_sequence_keys.append("left_wrench")
-    if online_require_control_flag_one:
+    residual_policy_in_use = getattr(config.model, "residual_policy_in_use", False)
+    if residual_policy_in_use:
+        if online_require_control_flag_one:
+            logging.warning("Ignoring online control_flag chunk filtering for residual training.")
+        online_require_control_flag_one = False
+    if online_require_control_flag_one or residual_policy_in_use:
         online_action_sequence_keys.append(CONTROL_FLAG_FEATURE_NAME)
 
-    # Get normalization stats and transforms before creating the cache builder. Residual targets are computed after
-    # these transforms so that they use the exact same action coordinate system as the residual model.
+    # The base policy still receives its original normalized observation/action coordinates. The residual target
+    # builder applies its separate static scale only to the action difference; image and wrench are not part of it.
     norm_stats = {}
     if data_config.repo_id != "fake":
         if data_config.norm_stats is None:
@@ -1159,6 +1161,9 @@ def create_hybrid_data_loader(
             )
         norm_stats = data_config.norm_stats
 
+    if residual_policy_in_use:
+        norm_stats = _transforms.residual_policy_norm_stats(norm_stats)
+
     transforms = [
         *data_config.repack_transforms.inputs,
         *data_config.data_transforms.inputs,
@@ -1167,11 +1172,9 @@ def create_hybrid_data_loader(
     ]
 
     residual_target_builder = None
-    if getattr(config.model, "residual_policy_in_use", False):
+    if residual_policy_in_use:
         if residual_model_def is None or residual_model_state is None:
             raise ValueError("Residual target generation requires residual_model_def and residual_model_state.")
-        if not residual_target_cache_key:
-            raise ValueError("Residual target generation requires residual_target_cache_key.")
         rollout = _residual_targets.BaseActionRollout(
             residual_model_def,
             mesh=residual_mesh,
@@ -1185,6 +1188,8 @@ def create_hybrid_data_loader(
             batch_size=residual_target_batch_size or config.batch_size,
             action_horizon=action_horizon,
             action_dim=config.model.action_dim,
+            action_scale=config.model.residual_action_scale,
+            intervention_value=config.model.residual_intervention_value,
         )
 
     dataset = HybridDataset(
@@ -1204,9 +1209,6 @@ def create_hybrid_data_loader(
         features=features,
         online_require_control_flag_one=online_require_control_flag_one,
         residual_target_builder=residual_target_builder,
-        residual_model_state=residual_model_state,
-        residual_cache_key=residual_target_cache_key,
-        residual_cache_dir=residual_target_cache_dir,
         seed=config.seed,
     )
 

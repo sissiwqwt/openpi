@@ -21,6 +21,18 @@ T = TypeVar("T")
 S = TypeVar("S")
 
 
+def residual_policy_norm_stats(norm_stats: Mapping[str, NormStats] | None) -> dict[str, NormStats] | None:
+    """Keep base state/action stats while leaving residual image and wrench inputs raw."""
+
+    if norm_stats is None:
+        return None
+    return {
+        key: value
+        for key, value in norm_stats.items()
+        if not any(term in key.lower() for term in ("image", "img", "wrench"))
+    }
+
+
 @runtime_checkable
 class DataTransformFn(Protocol):
     def __call__(self, data: DataDict) -> DataDict:

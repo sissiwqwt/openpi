@@ -21,6 +21,12 @@ from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
 INCREMENTAL_EPISODE_PREFIXES = ("episode_", "ep_")
 DATASET_DONE_MARKER_NAME = ".done"
+CONTROL_FLAG_FEATURE_NAME = "control_flag"
+CONTROL_FLAG_FEATURE_SPEC = {
+    "dtype": "float32",
+    "shape": (1,),
+    "names": [CONTROL_FLAG_FEATURE_NAME],
+}
 
 
 class AdaptiveSampler:
@@ -135,6 +141,7 @@ class OnlineDataFetcher:
         episode_clip_tail_seconds: float = 0.0,
         gripper_width_bias: float = 0.0,
         gripper_width_scale: float = 1.0,
+        require_control_flag: bool = False,
     ):
         self.datacloud_endpoint = datacloud_endpoint
         self.identifier = identifier
@@ -145,7 +152,10 @@ class OnlineDataFetcher:
         self.robot_type = robot_type
         self.fps = fps
         self.task_description = task_description
-        self.features = features or self._default_features()
+        self.features = dict(features) if features is not None else self._default_features()
+        self.require_control_flag = require_control_flag
+        if require_control_flag:
+            self.features.setdefault(CONTROL_FLAG_FEATURE_NAME, dict(CONTROL_FLAG_FEATURE_SPEC))
 
         # convert_data_to_zarr parameters
         self.use_absolute_action = use_absolute_action
@@ -194,7 +204,17 @@ class OnlineDataFetcher:
         if local_episodes:
             episodes_data.extend(local_episodes)
 
+        self._validate_control_flags(episodes_data)
         return episodes_data or None
+
+    def _validate_control_flags(self, episodes_data: List[Dict[str, np.ndarray]]) -> None:
+        if not self.require_control_flag:
+            return
+        missing = [index for index, episode in enumerate(episodes_data) if CONTROL_FLAG_FEATURE_NAME not in episode]
+        if missing:
+            raise ValueError(
+                f"Residual online data requires {CONTROL_FLAG_FEATURE_NAME!r}; missing from episodes {missing}."
+            )
 
     def _fetch_new_cloud_episodes(self) -> Optional[List[Dict[str, np.ndarray]]]:
         """Fetch new episodes from datacloud if cloud fetching is configured."""
@@ -292,6 +312,11 @@ class OnlineDataFetcher:
             if len(dataset) == 0:
                 logging.warning(f"Local LeRobot dataset is empty: {dataset_root}")
                 return None
+            if self.require_control_flag and CONTROL_FLAG_FEATURE_NAME not in dataset.meta.features:
+                raise ValueError(
+                    f"Residual online dataset {dataset_root} is missing required feature "
+                    f"{CONTROL_FLAG_FEATURE_NAME!r}."
+                )
 
             feature_keys = [feature for feature in self.features if feature in dataset.meta.features]
             if not feature_keys:
@@ -322,6 +347,8 @@ class OnlineDataFetcher:
             episodes.append(self._finalize_local_episode(feature_buffers, current_task))
             logging.info(f"Loaded {len(episodes)} episodes from local LeRobot dataset {dataset_root}")
             return episodes
+        except ValueError:
+            raise
         except Exception as e:
             logging.error(f"Error loading local LeRobot dataset {dataset_root}: {e}")
             import traceback

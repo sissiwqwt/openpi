@@ -152,6 +152,7 @@ def preprocess_observation(
     train: bool = False,
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
+    augment_wrist_rotation: bool = False,
 ) -> Observation:
     """Preprocess the observations by performing image augmentations (if train=True), resizing (if necessary), and
     filling in a default image mask (if necessary).
@@ -181,6 +182,8 @@ def preprocess_observation(
                     augmax.Resize(width, height),
                     augmax.Rotate((-5, 5)),
                 ]
+            elif augment_wrist_rotation:
+                transforms.append(augmax.Rotate((-5, 5)))
             transforms += [
                 augmax.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5),
             ]

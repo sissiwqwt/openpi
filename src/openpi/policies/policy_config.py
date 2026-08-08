@@ -68,6 +68,8 @@ def create_trained_policy(
         if data_config.asset_id is None:
             raise ValueError("Asset id is required to load norm stats.")
         norm_stats = _checkpoints.load_norm_stats(checkpoint_dir / "assets", data_config.asset_id)
+    if getattr(train_config.model, "residual_policy_in_use", False):
+        norm_stats = transforms.residual_policy_norm_stats(norm_stats)
 
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:

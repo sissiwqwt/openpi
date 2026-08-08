@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from openpi.training.residual_target_cache import ResidualTargetBuilder
 
@@ -19,39 +20,62 @@ class _FakeRollout:
         return np.full((batch_size, 2, 3), self.base_value, dtype=np.float32)
 
 
-def _item(index: int) -> dict:
+def _item(index: int, control_flag: tuple[float, float] = (-1.0, -1.0)) -> dict:
     return {
         "image": {"left_wrist_0_rgb": np.zeros((2, 2, 3), dtype=np.float32)},
         "image_mask": {"left_wrist_0_rgb": np.asarray(1, dtype=np.bool_)},
         "state": np.asarray([index, index + 1], dtype=np.float32),
         "actions": np.full((2, 3), index + 1, dtype=np.float32),
+        "control_flag": np.asarray(control_flag, dtype=np.float32)[:, None],
     }
 
 
-def test_residual_target_builder_builds_ground_truth_minus_base():
+def _builder(rollout: _FakeRollout) -> ResidualTargetBuilder:
+    return ResidualTargetBuilder(
+        _identity_transform,
+        rollout,
+        batch_size=2,
+        action_horizon=2,
+        action_dim=3,
+        action_scale=(0.5, 1.0, 2.0),
+    )
+
+
+def test_residual_target_builder_masks_and_normalizes_interventions():
     rollout = _FakeRollout(base_value=0.25)
-    builder = ResidualTargetBuilder(_identity_transform, rollout, batch_size=2, action_horizon=2, action_dim=3)
+    builder = _builder(rollout)
+    items = [
+        _item(0, (-1.0, 0.0)),
+        _item(1, (0.0, 0.0)),
+        _item(2, (0.0, -1.0)),
+    ]
 
-    targets = builder.build(None, _item, range(3))
+    targets = builder.build_online(None, items.__getitem__, range(3))
 
-    np.testing.assert_allclose(targets[0], 0.75)
-    np.testing.assert_allclose(targets[1], 1.75)
-    np.testing.assert_allclose(targets[2], 2.75)
+    np.testing.assert_allclose(targets[0, 0], [1.5, 0.75, 0.375])
+    np.testing.assert_allclose(targets[0, 1], 0.0)
+    np.testing.assert_allclose(targets[1], 0.0)
+    np.testing.assert_allclose(targets[2, 0], 0.0)
+    np.testing.assert_allclose(targets[2, 1], [5.5, 2.75, 1.375])
     assert rollout.calls == 2
 
 
-def test_residual_target_builder_reuses_valid_cache(tmp_path):
-    cache_path = tmp_path / "targets.npy"
-    first_rollout = _FakeRollout(base_value=0.5)
-    builder = ResidualTargetBuilder(_identity_transform, first_rollout, batch_size=2, action_horizon=2, action_dim=3)
-    first = builder.load_or_build(cache_path, None, _item, 3, source_name="offline:test")
+def test_residual_target_builder_skips_rollout_without_interventions():
+    rollout = _FakeRollout(base_value=999.0)
+    builder = _builder(rollout)
+    items = [_item(0, (0.0, 0.0)), _item(1, (0.0, 0.0))]
 
-    second_rollout = _FakeRollout(base_value=999.0)
-    second_builder = ResidualTargetBuilder(
-        _identity_transform, second_rollout, batch_size=2, action_horizon=2, action_dim=3
-    )
-    second = second_builder.load_or_build(cache_path, None, _item, 3, source_name="offline:test")
+    targets = builder.build_online(None, items.__getitem__, range(2))
 
-    np.testing.assert_allclose(first, second)
-    assert second_rollout.calls == 0
-    assert second.dtype == np.float32
+    np.testing.assert_array_equal(targets, 0.0)
+    assert rollout.calls == 0
+
+
+def test_residual_target_builder_requires_control_flag():
+    rollout = _FakeRollout(base_value=0.0)
+    builder = _builder(rollout)
+    item = _item(0)
+    del item["control_flag"]
+
+    with pytest.raises(ValueError, match="control_flag"):
+        builder.build_online(None, lambda _: item, range(1))
