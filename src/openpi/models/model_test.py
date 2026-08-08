@@ -59,8 +59,8 @@ def test_pi0_residual_policy_model(monkeypatch):
     actions = nnx_utils.module_jit(model.sample_actions)(key, obs, num_steps=2)
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
 
-    # Residual flow matching starts its own stream from Gaussian noise, so an
-    # untrained residual head is not expected to reproduce the base action yet.
+    # The residual branch is a deterministic direct regressor with a small random
+    # output initialization, so its untrained output only needs to remain finite.
     assert bool(jnp.all(jnp.isfinite(actions)))
 
 

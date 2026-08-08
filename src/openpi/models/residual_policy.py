@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 
-from openpi.shared import array_typing as at
 import openpi.shared.jax_debug as _jax_debug
 
 _MASK_IMAGE_PATH = Path(os.environ.get("OPENPI_RESIDUAL_CROSS_ATTN_MASK_PATH", "residual_cross_attn_mask.png"))
@@ -24,11 +23,9 @@ def make_residual_cross_attn_mask(image_mask, wrench_mask, action_horizon: int):
     """Allow all valid image tokens and only causal wrench tokens."""
 
     batch_size = image_mask.shape[0]
-    time_mask = jnp.ones((batch_size, 1), dtype=jnp.bool_)
-    slow_condition_mask = jnp.concatenate([time_mask, image_mask], axis=1)
-    slow_condition_attn = jnp.broadcast_to(
-        slow_condition_mask[:, None, :],
-        (batch_size, action_horizon, slow_condition_mask.shape[1]),
+    image_attn = jnp.broadcast_to(
+        image_mask[:, None, :],
+        (batch_size, action_horizon, image_mask.shape[1]),
     )
 
     causal_wrench_attn = jnp.tril(jnp.ones((action_horizon, action_horizon), dtype=jnp.bool_))
@@ -37,7 +34,7 @@ def make_residual_cross_attn_mask(image_mask, wrench_mask, action_horizon: int):
         (batch_size, action_horizon, action_horizon),
     )
     causal_wrench_attn = jnp.logical_and(causal_wrench_attn, wrench_mask[:, None, None])
-    cross_attn_mask = jnp.concatenate([slow_condition_attn, causal_wrench_attn], axis=-1)[:, None, :, :]
+    cross_attn_mask = jnp.concatenate([image_attn, causal_wrench_attn], axis=-1)[:, None, :, :]
     if _jax_debug.enabled():
         jax.debug.callback(_save_residual_cross_attn_mask, cross_attn_mask[0, 0])
     return cross_attn_mask
@@ -53,15 +50,6 @@ def expand_action_scale(scale: tuple[float, ...], action_dim: int) -> tuple[floa
     if any(value <= 0 for value in scale):
         raise ValueError("residual_action_scale values must be positive")
     return (*scale, *((1.0,) * (action_dim - len(scale))))
-
-
-def _posemb_sincos(pos: at.Real[at.Array, " b"], embedding_dim: int):
-    if embedding_dim % 2 != 0:
-        raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
-    half_dim = embedding_dim // 2
-    frequencies = jnp.exp(-jnp.log(10_000.0) * jnp.arange(half_dim) / max(half_dim - 1, 1))
-    sinusoid_input = pos[:, None] * frequencies[None, :]
-    return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
 def _dropout(x, rng, rate: float, *, train: bool):
@@ -135,8 +123,6 @@ class _LinenResidualPolicyCore(nn.Module):
         image_mask,
         wrench_memory,
         wrench_mask,
-        noisy_actions,
-        timestep,
         dropout_rng,
         *,
         train: bool = False,
@@ -150,57 +136,52 @@ class _LinenResidualPolicyCore(nn.Module):
         dtype = jnp.dtype(self.dtype)
         dense_init = nn.initializers.normal(stddev=0.02)
 
-        action_tokens = nn.Dense(
-            self.width,
-            dtype=dtype,
-            kernel_init=dense_init,
-            name="action_in_proj",
-        )(noisy_actions)
-        action_position = self.param(
-            "action_pos_embedding",
+        action_queries = self.param(
+            "action_query_embedding",
             nn.initializers.normal(stddev=0.02),
             (1, self.action_horizon, self.width),
         )
-        action_tokens = action_tokens + action_position.astype(dtype)
+        action_tokens = jnp.broadcast_to(
+            action_queries.astype(dtype),
+            (image_memory.shape[0], self.action_horizon, self.width),
+        )
 
-        time_token = _posemb_sincos(timestep, self.width).astype(dtype)[:, None, :]
         image_memory = nn.Dense(
             self.width,
             dtype=dtype,
             kernel_init=dense_init,
             name="condition_obs_proj",
         )(image_memory)
-        slow_context = jnp.concatenate([time_token, image_memory], axis=1)
         condition_position = self.param(
             "condition_pos_embedding",
             nn.initializers.normal(stddev=0.02),
-            (1, 1 + self.image_token_count + self.action_horizon, self.width),
+            (1, self.image_token_count + self.action_horizon, self.width),
         )
-        slow_context = slow_context + condition_position[:, : slow_context.shape[1]].astype(dtype)
-        slow_context = nn.Dense(
+        image_context = image_memory + condition_position[:, : self.image_token_count].astype(dtype)
+        image_context = nn.Dense(
             self.mlp_dim,
             dtype=dtype,
             kernel_init=dense_init,
             name="condition_mlp_in",
-        )(slow_context)
-        slow_context = slow_context * jnp.tanh(jax.nn.softplus(slow_context))
-        slow_context = nn.Dense(
+        )(image_context)
+        image_context = image_context * jnp.tanh(jax.nn.softplus(image_context))
+        image_context = nn.Dense(
             self.width,
             dtype=dtype,
             kernel_init=dense_init,
             name="condition_mlp_out",
-        )(slow_context)
+        )(image_context)
 
-        wrench_start = slow_context.shape[1]
+        wrench_start = self.image_token_count
         wrench_memory = wrench_memory.astype(dtype) + condition_position[
             :, wrench_start : wrench_start + self.action_horizon
         ].astype(dtype)
-        context = jnp.concatenate([slow_context, wrench_memory], axis=1)
+        context = jnp.concatenate([image_context, wrench_memory], axis=1)
 
         self_attn_mask = jnp.tril(jnp.ones((self.action_horizon, self.action_horizon), dtype=jnp.bool_))
         self_attn_mask = jnp.broadcast_to(
             self_attn_mask[None, None, :, :],
-            (noisy_actions.shape[0], 1, self.action_horizon, self.action_horizon),
+            (image_memory.shape[0], 1, self.action_horizon, self.action_horizon),
         )
         cross_attn_mask = make_residual_cross_attn_mask(image_mask, wrench_mask, self.action_horizon)
         dropout_rngs = jax.random.split(dropout_rng, self.num_layers * 3)
@@ -226,7 +207,7 @@ class _LinenResidualPolicyCore(nn.Module):
         return nn.Dense(
             self.action_dim,
             dtype=dtype,
-            kernel_init=nn.initializers.zeros,
+            kernel_init=nn.initializers.normal(stddev=0.001),
             bias_init=nn.initializers.zeros,
             name="action_out_proj",
         )(action_tokens)
@@ -237,8 +218,6 @@ class _LinenResidualPolicyCore(nn.Module):
             jnp.ones((1, self.image_token_count), dtype=jnp.bool_),
             jnp.zeros((1, self.action_horizon, self.width), dtype=jnp.dtype(self.dtype)),
             jnp.ones((1,), dtype=jnp.bool_),
-            jnp.zeros((1, self.action_horizon, self.action_dim), dtype=jnp.float32),
-            jnp.ones((1,), dtype=jnp.float32),
             jax.random.key(0),
             train=False,
         )

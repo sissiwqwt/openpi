@@ -198,15 +198,13 @@ def test_residual_cross_attn_mask():
     wrench_mask = jnp.array([True])
     mask = _residual_policy.make_residual_cross_attn_mask(image_mask, wrench_mask, action_horizon=4)
 
-    assert mask.shape == (1, 1, 4, 8)
-    assert mask[0, 0, 0].tolist() == [True, True, True, False, True, False, False, False]
-    assert mask[0, 0, 3].tolist() == [True, True, True, False, True, True, True, True]
+    assert mask.shape == (1, 1, 4, 7)
+    assert mask[0, 0, 0].tolist() == [True, True, False, True, False, False, False]
+    assert mask[0, 0, 3].tolist() == [True, True, False, True, True, True, True]
     save_attn_mask(mask[0, 0], file_path="residual_cross_attn_mask.png")
 
-    no_wrench_mask = _residual_policy.make_residual_cross_attn_mask(
-        image_mask, jnp.array([False]), action_horizon=4
-    )
-    assert no_wrench_mask[0, 0, 3].tolist() == [True, True, True, False, False, False, False, False]
+    no_wrench_mask = _residual_policy.make_residual_cross_attn_mask(image_mask, jnp.array([False]), action_horizon=4)
+    assert no_wrench_mask[0, 0, 3].tolist() == [True, True, False, False, False, False, False]
 
 
 def test_residual_wrench_gru_is_causal():
@@ -234,8 +232,6 @@ def test_residual_action_is_causal_with_respect_to_wrench():
     image_mask = jnp.ones((1, 256), dtype=jnp.bool_)
     wrench = jnp.arange(24, dtype=jnp.float32).reshape(1, 4, 6) / 10
     future_changed = wrench.at[:, 3, :].add(1_000)
-    noisy_actions = jax.random.normal(jax.random.key(3), (1, 4, config.action_dim))
-    timestep = jnp.array([0.5])
 
     def residual_actions(wrench_sequence):
         memory = model.residual_policy.wrench_gru(wrench_sequence)
@@ -244,8 +240,6 @@ def test_residual_action_is_causal_with_respect_to_wrench():
             image_mask,
             memory,
             jnp.array([True]),
-            noisy_actions,
-            timestep,
             jax.random.key(5),
             train=False,
         )
@@ -257,16 +251,43 @@ def test_residual_action_is_causal_with_respect_to_wrench():
     assert not jnp.array_equal(actions[:, 3], changed_actions[:, 3])
 
 
-def test_residual_loss_uses_flow_matching_velocity_target():
+def test_residual_loss_directly_regresses_only_physical_dimensions():
     key = jax.random.key(11)
     config = _residual_config()
     model = config.create(key)
     actions = jnp.ones((1, config.action_horizon, config.action_dim), dtype=jnp.float32)
+    actions = actions.at[..., -1].set(1_000)
     observation = config.fake_obs(1)
 
-    # The residual output projection is zero initialized, so the first loss is
-    # exactly the squared flow-matching velocity target, noise - residual_target.
-    loss = model.compute_loss(key, observation, actions)
-    _, noise_rng, _, _ = jax.random.split(key, 4)
-    expected = jnp.mean(jnp.square(jax.random.normal(noise_rng, actions.shape) - actions), axis=-1)
-    assert jnp.allclose(loss, expected)
+    assert jnp.any(model.residual_policy.core.action_out_proj["kernel"].value != 0)
+    model.residual_policy.core.action_out_proj["kernel"].value = jnp.zeros_like(
+        model.residual_policy.core.action_out_proj["kernel"].value
+    )
+    model.residual_policy.core.action_out_proj["bias"].value = jnp.zeros_like(
+        model.residual_policy.core.action_out_proj["bias"].value
+    )
+
+    loss, prediction = model.compute_residual_loss_with_prediction(key, observation, actions)
+    assert jnp.array_equal(prediction, jnp.zeros_like(prediction))
+    assert jnp.allclose(loss, 1.0)
+
+
+def test_residual_prediction_is_deterministic_and_masks_padding():
+    config = _residual_config()
+    model = config.create(jax.random.key(0))
+    core = model.residual_policy.core
+    image_feature_dim = core.condition_obs_proj["kernel"].value.shape[0]
+    image_memory = jax.random.normal(jax.random.key(1), (1, 256, image_feature_dim))
+    image_mask = jnp.ones((1, 256), dtype=jnp.bool_)
+    wrench = jnp.zeros((1, config.action_horizon, 6), dtype=jnp.float32)
+    wrench_mask = jnp.array([True])
+
+    prediction_a = model._sample_residual_actions(  # noqa: SLF001
+        jax.random.key(2), image_memory, image_mask, wrench, wrench_mask, num_steps=1
+    )
+    prediction_b = model._sample_residual_actions(  # noqa: SLF001
+        jax.random.key(3), image_memory, image_mask, wrench, wrench_mask, num_steps=50
+    )
+
+    assert jnp.array_equal(prediction_a, prediction_b)
+    assert jnp.array_equal(prediction_a[..., 7:], jnp.zeros_like(prediction_a[..., 7:]))

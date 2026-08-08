@@ -1,8 +1,6 @@
 python scripts/sync_checkpoints_to_remote.py \
-    --remote-host 100.100.101.242 \
+    --remote-host 127.0.0.1 \
     --remote-user wangyi \
-    --run-rsync-on-remote \
-    --local-host-for-remote-pull 47.116.54.247 \
-    --local-user-for-remote-pull wendi \
-    --checkpoint-dir /home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_online_run1 \
-    --remote-dir /home/wangyi/Desktop/pi_ckpt/towel_v13_online_run1
+    --ssh-port 22022 \
+    --checkpoint-dir /home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_residual/towel_v13_100_residual_v4_offline_0809_run1 \
+    --remote-dir /home/wangyi/Desktop/pi_ckpt/residual

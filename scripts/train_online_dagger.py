@@ -38,6 +38,7 @@ import openpi.training.checkpoints as _checkpoints
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.training.optimizer as _optimizer
+import openpi.training.residual_logging as _residual_logging
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
@@ -315,6 +316,7 @@ def train_step_with_per_sample_loss(
     rng: at.KeyArrayLike,
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
+    is_online: at.Bool[at.Array, " b"],
 ) -> tuple[training_utils.TrainState, dict[str, at.Array], at.Array]:
     """Train step that also returns per-sample losses for adaptive sampling."""
     model = nnx.merge(state.model_def, state.params)
@@ -324,14 +326,28 @@ def train_step_with_per_sample_loss(
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
-        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss), jnp.mean(chunked_loss, axis=-1)
+        if getattr(config.model, "residual_policy_in_use", False):
+            chunked_loss, residual_prediction = model.compute_residual_loss_with_prediction(
+                rng, observation, actions, train=True
+            )
+            residual_metrics = _residual_logging.residual_prediction_metrics(
+                residual_prediction,
+                actions,
+                is_online,
+                config.model.residual_action_scale,
+            )
+        else:
+            chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+            residual_metrics = {}
+        return jnp.mean(chunked_loss), (jnp.mean(chunked_loss, axis=-1), residual_metrics)
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    (loss, per_sample_loss), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(
+    (loss, (per_sample_loss, residual_metrics)), grads = nnx.value_and_grad(
+        loss_fn, argnums=diff_state, has_aux=True
+    )(
         model, train_rng, observation, actions
     )
 
@@ -374,6 +390,7 @@ def train_step_with_per_sample_loss(
                 grads.filter(nnx_utils.PathRegex(".*residual_policy/wrench_gru.*"))
             ),
         )
+        info.update(residual_metrics)
     _jax_debug.inspect(
         "train/metrics",
         *info.values(),
@@ -543,7 +560,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
         observation, actions, is_online = batch_with_flags
     else:
         observation, actions = batch_with_flags
-        is_online = None
+        is_online = jnp.zeros(actions.shape[0], dtype=jnp.bool_)
 
     batch = (observation, actions)
     logging.info(f"Initialized hybrid data loader:\n{training_utils.array_tree_to_info(batch)}")
@@ -604,7 +621,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
     ptrain_step = jax.jit(
         functools.partial(train_step_with_per_sample_loss, config),
-        in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
+        in_shardings=(replicated_sharding, train_state_sharding, data_sharding, data_sharding),
         # Per-sample losses follow the batch sharding; replicating them would add
         # a cross-device collective to every step just for adaptive sampling.
         out_shardings=(train_state_sharding, replicated_sharding, data_sharding),
@@ -646,7 +663,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
                 logging.info(f"Added {len(new_episodes)} new episodes at step {step}")
 
         with sharding.set_mesh(mesh):
-            train_state, info, per_sample_loss = ptrain_step(train_rng, train_state, batch)
+            train_state, info, per_sample_loss = ptrain_step(train_rng, train_state, batch, is_online)
         infos.append(info)
 
         # Update adaptive sampler weights periodically. Converting per-sample loss
@@ -683,7 +700,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
 
         if step % config.log_interval == 0:
             stacked_infos = common_utils.stack_forest(infos)
-            reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
+            # Source-specific residual metrics are NaN when a log window contains
+            # no matching tokens. Ignore those empty batches during aggregation.
+            reduced_info = jax.device_get(jax.tree.map(jnp.nanmean, stacked_infos))
 
             # Add online dagger specific metrics
             sampling_stats = hybrid_dataset.get_sampling_stats()
@@ -723,7 +742,7 @@ def main(args: _config.OnlineDaggerTrainConfig):
             observation, actions, is_online = batch_with_flags
         else:
             observation, actions = batch_with_flags
-            is_online = None
+            is_online = jnp.zeros(actions.shape[0], dtype=jnp.bool_)
         batch = (observation, actions)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:

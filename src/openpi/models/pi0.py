@@ -163,6 +163,7 @@ class Pi0(_model.BaseModel):
         self.original_head = config.original_head
         self.cross_attention_latency = config.cross_attention_latency
         self.residual_image_keys = config.residual_image_keys
+        self.residual_action_dim = len(config.residual_action_scale) if config.residual_policy_in_use else 0
         self.residual_action_scale = (
             _residual_policy.expand_action_scale(config.residual_action_scale, config.action_dim)
             if config.residual_policy_in_use
@@ -418,6 +419,11 @@ class Pi0(_model.BaseModel):
         scale = jnp.asarray(self.residual_action_scale, dtype=normalized_residual.dtype)
         return normalized_residual * scale
 
+    def _mask_residual_padding(self, residual_actions):
+        if self.residual_action_dim == self.action_dim:
+            return residual_actions
+        return residual_actions.at[..., self.residual_action_dim :].set(0)
+
     def sample_base_actions(
         self,
         rng: at.KeyArrayLike,
@@ -499,10 +505,14 @@ class Pi0(_model.BaseModel):
             )
         return base_actions, prefix_tokens, prefix_mask
 
-    def _compute_residual_loss(
+    def compute_residual_loss_with_prediction(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
-    ):
-        preprocess_rng, noise_rng, time_rng, dropout_rng = jax.random.split(rng, 4)
+    ) -> tuple[at.Float[at.Array, "*b ah"], at.Float[at.Array, "*b ah ad"]]:
+        """Compute the direct residual loss and return the prediction from the same forward pass."""
+
+        if not self.residual_policy_in_use:
+            raise ValueError("Residual loss with prediction is only available when residual_policy_in_use=True.")
+        preprocess_rng, dropout_rng = jax.random.split(rng)
         observation = _model.preprocess_observation(
             preprocess_rng,
             observation,
@@ -514,52 +524,43 @@ class Pi0(_model.BaseModel):
         image_memory, image_mask = self._get_residual_image_memory(observation)
         residual_target = actions
 
-        batch_shape = actions.shape[:-2]
-        noise = jax.random.normal(noise_rng, actions.shape)
-        time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
-        noisy_residual = time[..., None, None] * noise + (1 - time[..., None, None]) * residual_target
-        residual_velocity = noise - residual_target
-
         wrench_memory = self._get_wrench_memory(observation)
         wrench_mask = self._get_wrench_mask(observation)
         _jax_debug.inspect(
             "residual/targets",
             residual_target,
-            noisy_residual,
-            residual_velocity,
             residual_target[0],
-            time,
             wrench_memory,
             wrench_mask,
             names=(
                 "residual_target",
-                "noisy_residual",
-                "residual_velocity",
                 "first_sample_residual_chunk",
-                "time",
                 "wrench_memory",
                 "wrench_mask",
             ),
             full_value_names=("first_sample_residual_chunk",),
         )
-        residual_velocity_pred = self.residual_policy.core(
+        residual_pred = self.residual_policy.core(
             image_memory,
             image_mask,
             wrench_memory,
             wrench_mask,
-            noisy_residual,
-            time,
             dropout_rng,
             train=train,
         )
-        residual_loss = jnp.mean(jnp.square(residual_velocity_pred - residual_velocity), axis=-1)
+        residual_loss = jnp.mean(
+            jnp.square(
+                residual_pred[..., : self.residual_action_dim] - residual_target[..., : self.residual_action_dim]
+            ),
+            axis=-1,
+        )
         _jax_debug.inspect(
             "residual/prediction",
-            residual_velocity_pred,
+            residual_pred,
             residual_loss,
-            names=("residual_velocity_pred", "residual_loss"),
+            names=("residual_pred", "residual_loss"),
         )
-        return residual_loss
+        return residual_loss, residual_pred
 
     def _sample_actions_with_residual(
         self,
@@ -599,38 +600,27 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int = 10,
     ) -> jax.Array:
-        """Sample only the residual chunk from cached frozen SigLIP tokens and current wrench."""
+        """Predict a deterministic residual chunk from cached image tokens and current wrench."""
+        del num_steps
         batch_size = image_memory.shape[0]
         wrench_memory, wrench_mask = self._get_residual_wrench_memory(wrench, wrench_mask, batch_size)
-        residual_noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-        dt = -1.0 / num_steps
-
-        def step(carry):
-            residual_x_t, time = carry
-            residual_v_t = self.residual_policy.core(
-                image_memory,
-                image_mask,
-                wrench_memory,
-                wrench_mask,
-                residual_x_t,
-                jnp.broadcast_to(time, (batch_size,)),
-                rng,
-                train=False,
-            )
-            return residual_x_t + dt * residual_v_t, time + dt
-
-        def cond(carry):
-            return carry[1] >= -dt / 2
-
-        residual_actions, _ = jax.lax.while_loop(cond, step, (residual_noise, 1.0))
-        return residual_actions
+        residual_actions = self.residual_policy.core(
+            image_memory,
+            image_mask,
+            wrench_memory,
+            wrench_mask,
+            rng,
+            train=False,
+        )
+        return self._mask_residual_padding(residual_actions)
 
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
         if self.residual_policy_in_use:
-            return self._compute_residual_loss(rng, observation, actions, train=train)
+            residual_loss, _ = self.compute_residual_loss_with_prediction(rng, observation, actions, train=train)
+            return residual_loss
 
         if not self.reactive_in_use:
             preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
