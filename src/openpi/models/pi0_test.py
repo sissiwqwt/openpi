@@ -2,10 +2,32 @@ import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 
-import openpi.models.pi0_config as _pi0_config
-from openpi.models.pi0 import save_attn_mask
 from openpi.models import residual_policy as _residual_policy
+import openpi.models.gemma as _gemma
+from openpi.models.gru import GRUNetwork
+from openpi.models.pi0 import save_attn_mask
+import openpi.models.pi0_config as _pi0_config
 import openpi.shared.nnx_utils as nnx_utils
+
+
+def _residual_config(**kwargs) -> _pi0_config.Pi0Config:
+    return _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+        residual_width=32,
+        residual_mlp_dim=64,
+        residual_num_layers=2,
+        residual_num_heads=4,
+        residual_dropout_rate=0.0,
+        residual_wrench_hidden_dim=16,
+        **kwargs,
+    )
 
 
 def _get_frozen_state(config: _pi0_config.Pi0Config) -> nnx.State:
@@ -51,38 +73,63 @@ def test_pi0_all_lora():
 
 
 def test_pi0_residual_policy_freeze_filter():
-    config = _pi0_config.Pi0Config(
-        pi05=True,
-        paligemma_variant="dummy",
-        action_expert_variant="dummy",
-        cross_attention_config="dummy",
-        action_horizon=4,
-        action_dim=8,
-        use_state=False,
-        residual_policy_in_use=True,
-    )
+    config = _residual_config()
     abstract_model = nnx.eval_shape(config.create, jax.random.key(0))
     freeze_filter = config.get_freeze_filter()
     frozen_state = nnx.state(abstract_model, nnx.All(nnx.Param, freeze_filter)).flat_state()
     trainable_state = nnx.state(abstract_model, nnx.All(nnx.Param, nnx.Not(freeze_filter))).flat_state()
 
     assert all("residual_policy" not in path for path in frozen_state)
+    assert any("PaliGemma" in path and "img" in path for path in frozen_state)
     assert any("residual_policy" in path and "wrench_gru" in path for path in trainable_state)
     assert any("residual_policy" in path and "core" in path for path in trainable_state)
+    assert all("image_encoder" not in path for path in trainable_state)
     assert all("residual_policy" in path for path in trainable_state)
 
 
-def test_residual_state_update_only_touches_residual_subtree():
+def test_residual_policy_parameter_budget():
     config = _pi0_config.Pi0Config(
         pi05=True,
-        paligemma_variant="dummy",
-        action_expert_variant="dummy",
-        cross_attention_config="dummy",
-        action_horizon=4,
-        action_dim=8,
+        action_horizon=10,
         use_state=False,
         residual_policy_in_use=True,
     )
+    image_feature_dim = _gemma.get_config(config.paligemma_variant).width
+    image_token_count = (224 // 14) ** 2 * len(config.residual_image_keys)
+
+    def create_residual_modules(key):
+        rngs = nnx.Rngs(key)
+        core = _residual_policy.create_residual_policy_core(
+            action_dim=config.action_dim,
+            action_horizon=config.action_horizon,
+            image_token_count=image_token_count,
+            image_feature_dim=image_feature_dim,
+            width=config.residual_width,
+            mlp_dim=config.residual_mlp_dim,
+            num_layers=config.residual_num_layers,
+            num_heads=config.residual_num_heads,
+            dropout_rate=config.residual_dropout_rate,
+            dtype=config.dtype,
+        )
+        core.lazy_init(rngs=rngs, method="init")
+        wrench_gru = GRUNetwork(
+            hidden_size=config.residual_wrench_hidden_dim,
+            output_size=config.residual_width,
+            action_horizon=config.action_horizon,
+        )
+        wrench_gru.lazy_init(rngs=rngs, method="init")
+        return nnx.Dict(core=core, wrench_gru=wrench_gru)
+
+    abstract_modules = nnx.eval_shape(create_residual_modules, jax.random.key(0))
+    parameter_count = sum(
+        variable_state.value.size for variable_state in nnx.state(abstract_modules, nnx.Param).flat_state().values()
+    )
+
+    assert 28_000_000 <= parameter_count <= 32_000_000
+
+
+def test_residual_state_update_only_touches_residual_subtree():
+    config = _residual_config()
     model_a = config.create(jax.random.key(0))
     model_b = config.create(jax.random.key(1))
     residual_filter = nnx.All(nnx.Param, nnx_utils.PathRegex(".*residual_policy.*"))
@@ -99,32 +146,23 @@ def test_residual_state_update_only_touches_residual_subtree():
 
 
 def test_residual_cross_attn_mask():
-    prefix_mask = jnp.array([[True, True, False]])
+    image_mask = jnp.array([[True, True, False]])
     wrench_mask = jnp.array([True])
-    mask = _residual_policy.make_residual_cross_attn_mask(prefix_mask, wrench_mask, action_horizon=4)
+    mask = _residual_policy.make_residual_cross_attn_mask(image_mask, wrench_mask, action_horizon=4)
 
-    assert mask.shape == (1, 1, 4, 7)
-    assert mask[0, 0, 0].tolist() == [True, True, False, True, False, False, False]
-    assert mask[0, 0, 3].tolist() == [True, True, False, True, True, True, True]
+    assert mask.shape == (1, 1, 4, 8)
+    assert mask[0, 0, 0].tolist() == [True, True, True, False, True, False, False, False]
+    assert mask[0, 0, 3].tolist() == [True, True, True, False, True, True, True, True]
     save_attn_mask(mask[0, 0], file_path="residual_cross_attn_mask.png")
 
     no_wrench_mask = _residual_policy.make_residual_cross_attn_mask(
-        prefix_mask, jnp.array([False]), action_horizon=4
+        image_mask, jnp.array([False]), action_horizon=4
     )
-    assert no_wrench_mask[0, 0, 3].tolist() == [True, True, False, False, False, False, False]
+    assert no_wrench_mask[0, 0, 3].tolist() == [True, True, True, False, False, False, False, False]
 
 
 def test_residual_wrench_gru_is_causal():
-    config = _pi0_config.Pi0Config(
-        pi05=True,
-        paligemma_variant="dummy",
-        action_expert_variant="dummy",
-        cross_attention_config="dummy",
-        action_horizon=4,
-        action_dim=8,
-        use_state=False,
-        residual_policy_in_use=True,
-    )
+    config = _residual_config()
     model = config.create(jax.random.key(0))
     wrench = jnp.arange(24, dtype=jnp.float32).reshape(1, 4, 6) / 10
     future_changed = wrench.at[:, 3, :].add(1_000)
@@ -137,27 +175,15 @@ def test_residual_wrench_gru_is_causal():
 
 
 def test_residual_action_is_causal_with_respect_to_wrench():
-    config = _pi0_config.Pi0Config(
-        pi05=True,
-        paligemma_variant="dummy",
-        action_expert_variant="dummy",
-        cross_attention_config="dummy",
-        action_horizon=4,
-        action_dim=8,
-        use_state=False,
-        residual_policy_in_use=True,
-    )
+    config = _residual_config()
     model = config.create(jax.random.key(0))
     core = model.residual_policy.core
     core.action_out_proj["kernel"].value = jax.random.normal(
         jax.random.key(1), core.action_out_proj["kernel"].value.shape
     )
-    cross_out = core.cross_attn["cross_attn_vec_einsum"]["w"]
-    cross_out.value = jax.random.normal(jax.random.key(4), cross_out.value.shape)
-
-    prefix_width = core.prefix_proj["kernel"].value.shape[0]
-    prefix = jax.random.normal(jax.random.key(2), (1, 3, prefix_width))
-    prefix_mask = jnp.array([[True, True, False]])
+    image_feature_dim = core.condition_obs_proj["kernel"].value.shape[0]
+    image_memory = jax.random.normal(jax.random.key(2), (1, 256, image_feature_dim))
+    image_mask = jnp.ones((1, 256), dtype=jnp.bool_)
     wrench = jnp.arange(24, dtype=jnp.float32).reshape(1, 4, 6) / 10
     future_changed = wrench.at[:, 3, :].add(1_000)
     noisy_actions = jax.random.normal(jax.random.key(3), (1, 4, config.action_dim))
@@ -166,12 +192,14 @@ def test_residual_action_is_causal_with_respect_to_wrench():
     def residual_actions(wrench_sequence):
         memory = model.residual_policy.wrench_gru(wrench_sequence)
         return core(
-            prefix,
-            prefix_mask,
+            image_memory,
+            image_mask,
             memory,
             jnp.array([True]),
             noisy_actions,
             timestep,
+            jax.random.key(5),
+            train=False,
         )
 
     actions = residual_actions(wrench)
@@ -183,16 +211,7 @@ def test_residual_action_is_causal_with_respect_to_wrench():
 
 def test_residual_loss_uses_flow_matching_velocity_target():
     key = jax.random.key(11)
-    config = _pi0_config.Pi0Config(
-        pi05=True,
-        paligemma_variant="dummy",
-        action_expert_variant="dummy",
-        cross_attention_config="dummy",
-        action_horizon=4,
-        action_dim=8,
-        use_state=False,
-        residual_policy_in_use=True,
-    )
+    config = _residual_config()
     model = config.create(key)
     actions = jnp.ones((1, config.action_horizon, config.action_dim), dtype=jnp.float32)
     observation = config.fake_obs(1)
@@ -200,6 +219,6 @@ def test_residual_loss_uses_flow_matching_velocity_target():
     # The residual output projection is zero initialized, so the first loss is
     # exactly the squared flow-matching velocity target, noise - residual_target.
     loss = model.compute_loss(key, observation, actions)
-    _, noise_rng, _ = jax.random.split(key, 3)
+    _, noise_rng, _, _ = jax.random.split(key, 4)
     expected = jnp.mean(jnp.square(jax.random.normal(noise_rng, actions.shape) - actions), axis=-1)
     assert jnp.allclose(loss, expected)

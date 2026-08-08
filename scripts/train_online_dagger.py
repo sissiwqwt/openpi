@@ -38,7 +38,6 @@ import openpi.training.checkpoints as _checkpoints
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.training.optimizer as _optimizer
-import openpi.training.residual_target_cache as _residual_targets
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
@@ -511,19 +510,6 @@ def main(args: _config.OnlineDaggerTrainConfig):
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
-    residual_target_cache_key = ""
-    if getattr(config.model, "residual_policy_in_use", False):
-        cache_weight_loader = config.weight_loader
-        if isinstance(cache_weight_loader, _weight_loaders.OverlayWeightLoader):
-            cache_weight_loader = cache_weight_loader.base_loader
-        residual_target_cache_key = _residual_targets.make_cache_key(
-            args.config_name,
-            repr(config.model),
-            repr(cache_weight_loader),
-            online_config.residual_target_num_steps,
-            online_config.residual_target_batch_size or config.batch_size,
-        )
-
     # Create hybrid data loader
     data_loader = _data_loader.create_hybrid_data_loader(
         config,
@@ -541,8 +527,6 @@ def main(args: _config.OnlineDaggerTrainConfig):
         residual_model_def=train_state.model_def if getattr(config.model, "residual_policy_in_use", False) else None,
         residual_model_state=train_state.params if getattr(config.model, "residual_policy_in_use", False) else None,
         residual_mesh=mesh if getattr(config.model, "residual_policy_in_use", False) else None,
-        residual_target_cache_key=residual_target_cache_key,
-        residual_target_cache_dir=online_config.residual_target_cache_dir,
         residual_target_num_steps=online_config.residual_target_num_steps,
         residual_target_batch_size=online_config.residual_target_batch_size,
     )
@@ -589,6 +573,9 @@ def main(args: _config.OnlineDaggerTrainConfig):
         episode_clip_tail_seconds=online_config.episode_clip_tail_seconds,
         gripper_width_bias=online_config.gripper_width_bias,
         gripper_width_scale=online_config.gripper_width_scale,
+        # Residual targets are masked by human-intervention control flags. Keep
+        # the field in every online episode and fail at fetch time if it is absent.
+        require_control_flag=getattr(config.model, "residual_policy_in_use", False),
     )
     if online_config.online_require_control_flag_one:
         data_fetcher.features.setdefault(CONTROL_FLAG_FEATURE_NAME, dict(CONTROL_FLAG_FEATURE_SPEC))

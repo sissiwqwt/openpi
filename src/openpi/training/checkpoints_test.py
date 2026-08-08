@@ -16,6 +16,12 @@ def test_residual_checkpoint_filter_keeps_only_residual_params():
         action_horizon=4,
         use_state=False,
         residual_policy_in_use=True,
+        residual_width=32,
+        residual_mlp_dim=64,
+        residual_num_layers=2,
+        residual_num_heads=4,
+        residual_dropout_rate=0.0,
+        residual_wrench_hidden_dim=16,
     )
     model = nnx.eval_shape(config.create, jax.random.key(0))
     params = nnx.state(model)
@@ -39,4 +45,5 @@ def test_residual_checkpoint_filter_keeps_only_residual_params():
     assert all("residual_policy" in path for path in params_paths)
     assert any("residual_policy/core" in path for path in params_paths)
     assert any("residual_policy/wrench_gru" in path for path in params_paths)
+    assert all("image_encoder" not in path for path in params_paths)
     assert ema_paths == params_paths

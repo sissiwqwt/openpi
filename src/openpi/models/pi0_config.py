@@ -27,6 +27,18 @@ class Pi0Config(_model.BaseModelConfig):
     original_head: bool = False
     use_state: bool = True
 
+    # The residual branch reuses the frozen base-policy SigLIP. These settings
+    # control only the trainable correction decoder and wrench encoder.
+    residual_image_keys: tuple[str, ...] = ("left_wrist_0_rgb",)
+    residual_width: int = 512
+    residual_mlp_dim: int = 2048
+    residual_num_layers: int = 6
+    residual_num_heads: int = 4
+    residual_dropout_rate: float = 0.1
+    residual_wrench_hidden_dim: int = 256
+    residual_action_scale: tuple[float, ...] = (0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 1.0)
+    residual_intervention_value: float = -1.0
+
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
@@ -43,6 +55,20 @@ class Pi0Config(_model.BaseModelConfig):
     def __post_init__(self):
         if self.reactive_in_use and self.residual_policy_in_use:
             raise ValueError("reactive_in_use and residual_policy_in_use cannot both be enabled.")
+        if self.residual_policy_in_use:
+            if not self.residual_image_keys:
+                raise ValueError("residual_image_keys must contain at least one image key.")
+            if len(set(self.residual_image_keys)) != len(self.residual_image_keys):
+                raise ValueError("residual_image_keys must not contain duplicates.")
+            if self.residual_width % self.residual_num_heads != 0:
+                raise ValueError("residual_width must be divisible by residual_num_heads.")
+            if self.residual_num_layers <= 0:
+                raise ValueError("residual_num_layers must be positive.")
+            if not 0.0 <= self.residual_dropout_rate < 1.0:
+                raise ValueError("residual_dropout_rate must be in [0, 1).")
+            from openpi.models import residual_policy as _residual_policy
+
+            _residual_policy.expand_action_scale(self.residual_action_scale, self.action_dim)
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:

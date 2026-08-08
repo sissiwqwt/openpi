@@ -25,6 +25,10 @@ import numpy as np
 logger = logging.getLogger("openpi")
 
 PrefixAttentionSchedule = Literal["ones", "zeros", "linear", "exp"]
+_SIGLIP_PATCH_SIZE = 14
+_SIGLIP_IMAGE_TOKEN_COUNT = (_model.IMAGE_RESOLUTION[0] // _SIGLIP_PATCH_SIZE) * (
+    _model.IMAGE_RESOLUTION[1] // _SIGLIP_PATCH_SIZE
+)
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -158,6 +162,12 @@ class Pi0(_model.BaseModel):
         self.residual_policy_in_use = config.residual_policy_in_use
         self.original_head = config.original_head
         self.cross_attention_latency = config.cross_attention_latency
+        self.residual_image_keys = config.residual_image_keys
+        self.residual_action_scale = (
+            _residual_policy.expand_action_scale(config.residual_action_scale, config.action_dim)
+            if config.residual_policy_in_use
+            else (1.0,) * config.action_dim
+        )
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
@@ -201,20 +211,24 @@ class Pi0(_model.BaseModel):
 
         if config.residual_policy_in_use:
             residual_wrench_gru = gru(
-                hidden_size=action_expert_config.width // 2,
-                output_size=action_expert_config.width,
+                hidden_size=config.residual_wrench_hidden_dim,
+                output_size=config.residual_width,
                 action_horizon=config.action_horizon,
             )
             residual_wrench_gru.lazy_init(rngs=rngs, method="init")
-            residual_core = _residual_policy.ResidualPolicy(
+            residual_core = _residual_policy.create_residual_policy_core(
                 action_dim=config.action_dim,
                 action_horizon=config.action_horizon,
-                width=action_expert_config.width,
-                mlp_dim=action_expert_config.mlp_dim,
-                cross_config=cross_config,
+                image_token_count=_SIGLIP_IMAGE_TOKEN_COUNT * len(config.residual_image_keys),
+                image_feature_dim=paligemma_config.width,
+                width=config.residual_width,
+                mlp_dim=config.residual_mlp_dim,
+                num_layers=config.residual_num_layers,
+                num_heads=config.residual_num_heads,
+                dropout_rate=config.residual_dropout_rate,
                 dtype=config.dtype,
             )
-            residual_core.lazy_init(rngs=rngs, method="init", prefix_width=paligemma_config.width)
+            residual_core.lazy_init(rngs=rngs, method="init")
             self.residual_policy = nnx.Dict(wrench_gru=residual_wrench_gru, core=residual_core)
 
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
@@ -359,6 +373,51 @@ class Pi0(_model.BaseModel):
                     wrench_mask = jnp.broadcast_to(wrench_mask, (wrench.shape[0],))
         return self.residual_policy.wrench_gru(wrench) * wrench_mask[:, None, None], wrench_mask
 
+    def _get_residual_image_memory(
+        self,
+        observation: _model.Observation,
+        prefix_tokens: jax.Array | None = None,
+    ):
+        missing_keys = set(self.residual_image_keys) - set(observation.images)
+        if missing_keys:
+            raise ValueError(f"Residual image keys are missing from the observation: {sorted(missing_keys)}")
+
+        encoded_images = {}
+        if prefix_tokens is None:
+            for image_key in self.residual_image_keys:
+                encoded_images[image_key] = self.PaliGemma.img(observation.images[image_key], train=False)[0]
+        else:
+            required_prefix_tokens = _SIGLIP_IMAGE_TOKEN_COUNT * len(observation.images)
+            if prefix_tokens.shape[1] < required_prefix_tokens:
+                raise ValueError(
+                    f"Base prefix has {prefix_tokens.shape[1]} tokens, but at least "
+                    f"{required_prefix_tokens} image tokens are required."
+                )
+            token_offset = 0
+            for image_key in observation.images:
+                next_offset = token_offset + _SIGLIP_IMAGE_TOKEN_COUNT
+                if image_key in self.residual_image_keys:
+                    encoded_images[image_key] = prefix_tokens[:, token_offset:next_offset]
+                token_offset = next_offset
+
+        residual_tokens = []
+        image_masks = []
+        for image_key in self.residual_image_keys:
+            tokens = jax.lax.stop_gradient(encoded_images[image_key])
+            if tokens.shape[1] != _SIGLIP_IMAGE_TOKEN_COUNT:
+                raise ValueError(
+                    f"Frozen SigLIP returned {tokens.shape[1]} tokens for {image_key!r}; "
+                    f"expected {_SIGLIP_IMAGE_TOKEN_COUNT}."
+                )
+            mask = jnp.broadcast_to(observation.image_masks[image_key][:, None], tokens.shape[:2])
+            residual_tokens.append(tokens * mask[:, :, None])
+            image_masks.append(mask)
+        return jnp.concatenate(residual_tokens, axis=1), jnp.concatenate(image_masks, axis=1)
+
+    def _unnormalize_residual_actions(self, normalized_residual):
+        scale = jnp.asarray(self.residual_action_scale, dtype=normalized_residual.dtype)
+        return normalized_residual * scale
+
     def sample_base_actions(
         self,
         rng: at.KeyArrayLike,
@@ -443,11 +502,16 @@ class Pi0(_model.BaseModel):
     def _compute_residual_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ):
-        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        preprocess_rng, noise_rng, time_rng, dropout_rng = jax.random.split(rng, 4)
+        observation = _model.preprocess_observation(
+            preprocess_rng,
+            observation,
+            train=train,
+            image_keys=self.residual_image_keys,
+            augment_wrist_rotation=True,
+        )
 
-        prefix_tokens, prefix_mask, _ = self.embed_prefix(observation)
-        prefix_tokens = jax.lax.stop_gradient(prefix_tokens)
+        image_memory, image_mask = self._get_residual_image_memory(observation)
         residual_target = actions
 
         batch_shape = actions.shape[:-2]
@@ -479,12 +543,14 @@ class Pi0(_model.BaseModel):
             full_value_names=("first_sample_residual_chunk",),
         )
         residual_velocity_pred = self.residual_policy.core(
-            prefix_tokens,
-            prefix_mask,
+            image_memory,
+            image_mask,
             wrench_memory,
             wrench_mask,
             noisy_residual,
             time,
+            dropout_rng,
+            train=train,
         )
         residual_loss = jnp.mean(jnp.square(residual_velocity_pred - residual_velocity), axis=-1)
         _jax_debug.inspect(
@@ -511,28 +577,30 @@ class Pi0(_model.BaseModel):
             num_steps=num_steps,
             noise=noise,
         )
+        del prefix_mask
+        image_memory, image_mask = self._get_residual_image_memory(observation, prefix_tokens)
         residual_actions = self._sample_residual_actions(
             residual_rng,
+            image_memory,
+            image_mask,
             observation.wrench,
             observation.wrench_mask,
-            prefix_tokens=prefix_tokens,
-            prefix_mask=prefix_mask,
             num_steps=num_steps,
         )
-        return base_actions + residual_actions
+        return base_actions + self._unnormalize_residual_actions(residual_actions)
 
     def _sample_residual_actions(
         self,
         rng: at.KeyArrayLike,
+        image_memory: jax.Array,
+        image_mask: jax.Array,
         wrench: jax.Array | None,
         wrench_mask: jax.Array | None,
         *,
-        prefix_tokens: jax.Array,
-        prefix_mask: jax.Array,
         num_steps: int = 10,
     ) -> jax.Array:
-        """Sample only the residual chunk from cached prefix tokens and current wrench."""
-        batch_size = prefix_tokens.shape[0]
+        """Sample only the residual chunk from cached frozen SigLIP tokens and current wrench."""
+        batch_size = image_memory.shape[0]
         wrench_memory, wrench_mask = self._get_residual_wrench_memory(wrench, wrench_mask, batch_size)
         residual_noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
         dt = -1.0 / num_steps
@@ -540,12 +608,14 @@ class Pi0(_model.BaseModel):
         def step(carry):
             residual_x_t, time = carry
             residual_v_t = self.residual_policy.core(
-                prefix_tokens,
-                prefix_mask,
+                image_memory,
+                image_mask,
                 wrench_memory,
                 wrench_mask,
                 residual_x_t,
                 jnp.broadcast_to(time, (batch_size,)),
+                rng,
+                train=False,
             )
             return residual_x_t + dt * residual_v_t, time + dt
 

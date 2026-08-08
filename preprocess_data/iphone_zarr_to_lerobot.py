@@ -90,7 +90,12 @@ def convert_episode_to_lerobot_format(
         result["left_wrist_img"] = episode_data["left_wrist_img"]
     if "right_wrist_img" in episode_data:
         result["right_wrist_img"] = episode_data["right_wrist_img"]
-    
+    # Preserve the intervention marker when it is present in the source zarr.
+    # Residual target generation requires this field to distinguish human
+    # intervention frames from base-policy frames.
+    if "control_flag" in episode_data:
+        result["control_flag"] = np.asarray(episode_data["control_flag"], dtype=np.float32)
+
     result["task"] = task
     
     return result

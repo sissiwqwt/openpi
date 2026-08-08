@@ -36,6 +36,12 @@ def test_pi0_residual_policy_model(monkeypatch):
         action_dim=8,
         use_state=False,
         residual_policy_in_use=True,
+        residual_width=32,
+        residual_mlp_dim=64,
+        residual_num_layers=2,
+        residual_num_heads=4,
+        residual_dropout_rate=0.0,
+        residual_wrench_hidden_dim=16,
     )
     model = config.create(key)
 

@@ -1019,6 +1019,12 @@ pi05_residual_debug = dataclasses.replace(
     action_expert_variant="dummy",
     cross_attention_config="dummy",
     action_horizon=4,
+    residual_width=64,
+    residual_mlp_dim=128,
+    residual_num_layers=2,
+    residual_num_heads=4,
+    residual_dropout_rate=0.0,
+    residual_wrench_hidden_dim=32,
 )
 
 # Use `get_config` if you need to get a config by name in your 
