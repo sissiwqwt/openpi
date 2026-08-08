@@ -343,6 +343,22 @@ class Pi0(_model.BaseModel):
             return jnp.ones((observation.wrench.shape[0],), dtype=jnp.bool_)
         return observation.wrench_mask
 
+    def _get_residual_wrench_memory(self, wrench, wrench_mask, batch_size: int):
+        if wrench is None:
+            wrench = jnp.zeros((batch_size, self.action_horizon, 6), dtype=jnp.float32)
+            wrench_mask = jnp.zeros((batch_size,), dtype=jnp.bool_)
+        else:
+            wrench = jnp.asarray(wrench, dtype=jnp.float32)
+            if wrench.ndim == 2:
+                wrench = wrench[None, ...]
+            if wrench_mask is None:
+                wrench_mask = jnp.ones((wrench.shape[0],), dtype=jnp.bool_)
+            else:
+                wrench_mask = jnp.asarray(wrench_mask, dtype=jnp.bool_)
+                if wrench_mask.ndim == 0:
+                    wrench_mask = jnp.broadcast_to(wrench_mask, (wrench.shape[0],))
+        return self.residual_policy.wrench_gru(wrench) * wrench_mask[:, None, None], wrench_mask
+
     def sample_base_actions(
         self,
         rng: at.KeyArrayLike,
@@ -370,7 +386,7 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int = 10,
         noise: jax.Array | None = None,
-        debug: bool = True,
+        debug: bool = False,
     ):
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
@@ -497,8 +513,8 @@ class Pi0(_model.BaseModel):
         )
         residual_actions = self._sample_residual_actions(
             residual_rng,
-            observation,
-            base_actions=base_actions,
+            observation.wrench,
+            observation.wrench_mask,
             prefix_tokens=prefix_tokens,
             prefix_mask=prefix_mask,
             num_steps=num_steps,
@@ -508,18 +524,17 @@ class Pi0(_model.BaseModel):
     def _sample_residual_actions(
         self,
         rng: at.KeyArrayLike,
-        observation: _model.Observation,
+        wrench: jax.Array | None,
+        wrench_mask: jax.Array | None,
         *,
-        base_actions: jax.Array,
         prefix_tokens: jax.Array,
         prefix_mask: jax.Array,
         num_steps: int = 10,
     ) -> jax.Array:
-        """Sample only the residual chunk for a cached base plan."""
-        batch_size = observation.state.shape[0]
-        wrench_memory = self._get_wrench_memory(observation)
-        wrench_mask = self._get_wrench_mask(observation)
-        residual_noise = jax.random.normal(rng, base_actions.shape)
+        """Sample only the residual chunk from cached prefix tokens and current wrench."""
+        batch_size = prefix_tokens.shape[0]
+        wrench_memory, wrench_mask = self._get_residual_wrench_memory(wrench, wrench_mask, batch_size)
+        residual_noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
         dt = -1.0 / num_steps
 
         def step(carry):

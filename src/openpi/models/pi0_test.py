@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import openpi.models.pi0_config as _pi0_config
 from openpi.models.pi0 import save_attn_mask
 from openpi.models import residual_policy as _residual_policy
+import openpi.shared.nnx_utils as nnx_utils
 
 
 def _get_frozen_state(config: _pi0_config.Pi0Config) -> nnx.State:
@@ -69,6 +70,32 @@ def test_pi0_residual_policy_freeze_filter():
     assert any("residual_policy" in path and "wrench_gru" in path for path in trainable_state)
     assert any("residual_policy" in path and "core" in path for path in trainable_state)
     assert all("residual_policy" in path for path in trainable_state)
+
+
+def test_residual_state_update_only_touches_residual_subtree():
+    config = _pi0_config.Pi0Config(
+        pi05=True,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        cross_attention_config="dummy",
+        action_horizon=4,
+        action_dim=8,
+        use_state=False,
+        residual_policy_in_use=True,
+    )
+    model_a = config.create(jax.random.key(0))
+    model_b = config.create(jax.random.key(1))
+    residual_filter = nnx.All(nnx.Param, nnx_utils.PathRegex(".*residual_policy.*"))
+    base_filter = nnx.All(nnx.Param, nnx.Not(residual_filter))
+
+    base_before = nnx.state(model_a, base_filter).flat_state()
+    residual_state = nnx.state(model_a).filter(residual_filter)
+    residual_state.replace_by_pure_dict(nnx.state(model_b).filter(residual_filter).to_pure_dict())
+    base_after = nnx.state(model_a, base_filter).flat_state()
+
+    assert base_before.keys() == base_after.keys()
+    for key in base_before:
+        assert jnp.array_equal(base_before[key].value, base_after[key].value)
 
 
 def test_residual_cross_attn_mask():
