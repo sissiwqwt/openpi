@@ -1522,6 +1522,24 @@ _CONFIGS = [
         save_interval=10_000,
         num_workers=16,
     ),
+    # Pi0.5 gift task checkpoint used by the validated OpenPI RTC rollout.
+    TrainConfig(
+        name="pi05_umi_dual_arm_quat_gift",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=48,
+            discrete_state_input=False,
+        ),
+        data=UmiDualArmDataConfig(
+            repo_id="/home/it002338/Junlin_lv/pi0/CHANGE_ME_dataset",
+            assets=AssetsConfig(asset_id="gift_20260811"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=130_000,
+    ),
     #
     # Pi0.5 variant for the "multibox pnp + close-lid mixed-training" run. Same
     # dataset/transform layout as above; only the norm-stats asset_id differs: the
