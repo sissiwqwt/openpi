@@ -1161,7 +1161,7 @@ _CONFIGS = [
         reactive_in_use=True, use_state=False, original_head=False, cross_attention_latency=3,
         ), # change chunk size here
         data=LeRobotSingleiPhoneFlexivDataConfig(
-            repo_id="flexiv/towel_v13_100", # change dataset name here
+            repo_id="flexiv/towelv13_100", # change dataset name here
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
             assets=AssetsConfig(
