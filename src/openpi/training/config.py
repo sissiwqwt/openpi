@@ -1077,31 +1077,6 @@ _CONFIGS = [
         keep_period=500,
         fsdp_devices=2,
     ),
-    TrainConfig(
-        name="pi05_iPhoneSingle_book_insertion_v3_100_residual",
-        model=pi05_residual,
-        data=LeRobotSingleiPhoneFlexivDataConfig(
-            repo_id="flexiv/book_insertion_v3_100",
-            base_config=DataConfig(prompt_from_task=True),
-            extra_delta_transform=True,
-        ),
-        batch_size=32,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
-        ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        copy_reactive_from_action_expert=False,
-        freeze_filter=pi05_residual.get_freeze_filter(),
-        pytorch_weight_path="/path/to/your/pytorch_weight_path",
-        num_train_steps=30_000,
-        keep_period=500,
-        fsdp_devices=2,
-    ),
         TrainConfig(
         name="pi05_iPhoneSingle_book_insertion_v2_100_reactive", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 
@@ -1189,6 +1164,11 @@ _CONFIGS = [
             repo_id="flexiv/towel_v13_100", # change dataset name here
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=True,
+            assets=AssetsConfig(
+                        assets_dir="/mnt/data/users/wendi/openpi/checkpoints/"
+                        "pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/assets",
+                        asset_id="flexiv/towelv13_100",
+                    ),
         ),
         batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(
@@ -1199,12 +1179,52 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+                "/home/wendi/Desktop/openpi/checkpoints/"
+                "pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params"
+            ),
         copy_reactive_from_action_expert=True,
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
-        keep_period=500,
+        keep_period=1000,
         fsdp_devices=2,
+    ),
+    TrainConfig(
+        name="pi05_iPhoneSingle_hanoi_v1_100_residual",
+        model=pi05_residual,
+        data=LeRobotSingleiPhoneFlexivDataConfig(
+            repo_id="flexiv/hanoi_v1_100",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+            # Reuse the normalization statistics from the existing towelv13
+            # reactive run.  The historical asset id omits the repo underscore.
+            assets=AssetsConfig(
+                assets_dir="/mnt/data/users/wendi/openpi/checkpoints/"
+                "25000/assets",
+                asset_id="flexiv/hanoi_v1_100",
+            ),
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/home/wendi/Desktop/openpi/checkpoints/"
+            "25000/params"
+        ),
+        copy_reactive_from_action_expert=False,
+        freeze_filter=pi05_residual.get_freeze_filter(),
+        num_train_steps=30_000,
+        keep_period=500,
+        # Residual training freezes the large base model. Replicate it across
+        # data-parallel devices to avoid FSDP all-gathers for every train step.
+        fsdp_devices=1,
+        online_use_wrench=True,
     ),
     TrainConfig(
         name="pi05_iPhoneSingle_towelv13_100_residual",
@@ -1243,6 +1263,43 @@ _CONFIGS = [
         fsdp_devices=1,
         online_use_wrench=True,
     ),
+    TrainConfig(
+            name="pi05_iPhoneSingle_book_insertion_v3_100_residual",
+            model=pi05_residual,
+            data=LeRobotSingleiPhoneFlexivDataConfig(
+                repo_id="flexiv/book_insertion_v3_100",
+                base_config=DataConfig(prompt_from_task=True),
+                extra_delta_transform=True,
+                # Reuse the normalization statistics from the existing towelv13
+                # reactive run.  The historical asset id omits the repo underscore.
+                assets=AssetsConfig(
+                    assets_dir="/mnt/data/users/wendi/openpi/checkpoints/"
+                    "30000/assets",
+                    asset_id="flexiv/book_insertion_v3_100",
+                ),
+            ),
+            batch_size=32,
+            lr_schedule=_optimizer.CosineDecaySchedule(
+                warmup_steps=10_000,
+                peak_lr=5e-5,
+                decay_steps=1_000_000,
+                decay_lr=5e-5,
+            ),
+            optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+            ema_decay=0.999,
+            weight_loader=weight_loaders.CheckpointWeightLoader(
+                "/home/wendi/Desktop/openpi/checkpoints/"
+                "30000/params"
+            ),
+            copy_reactive_from_action_expert=False,
+            freeze_filter=pi05_residual.get_freeze_filter(),
+            num_train_steps=30_000,
+            keep_period=500,
+            # Residual training freezes the large base model. Replicate it across
+            # data-parallel devices to avoid FSDP all-gathers for every train step.
+            fsdp_devices=1,
+            online_use_wrench=True,
+        ),
     TrainConfig(
         name="pi05_iPhoneSingle_towelv12_50_tdk_reactive", # change config name here
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False, 

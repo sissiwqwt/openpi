@@ -29,8 +29,8 @@ export OPENPI_RESIDUAL_CROSS_ATTN_MASK_PATH="${OPENPI_RESIDUAL_CROSS_ATTN_MASK_P
 : "${OPENPI_OVERWRITE:=1}"
 export OPENPI_RESUME
 
-exp_name="${OPENPI_EXP_NAME:-towel_v13_100_residual_v4_offline_0809_run1}"
-base_init_checkpoint="${OPENPI_BASE_INIT_CHECKPOINT:-/home/wendi/Desktop/openpi/checkpoints/pi05_iPhoneSingle_towelv13_100_reactive/towelv13_100_reactive_run1/29999/params}"
+exp_name="${OPENPI_EXP_NAME:-hanoi_v1_100_residual_v4_online_0809_run1}"
+base_init_checkpoint="${OPENPI_BASE_INIT_CHECKPOINT:-/home/wendi/Desktop/openpi/checkpoints/25000/params}"
 residual_init_checkpoint="${OPENPI_RESIDUAL_INIT_CHECKPOINT:-}"
 save_interval="${OPENPI_SAVE_INTERVAL:-1000}"
 log_interval="${OPENPI_LOG_INTERVAL:-5}"
@@ -41,13 +41,13 @@ batch_size="${OPENPI_BATCH_SIZE:-}"
 residual_target_num_steps="${OPENPI_RESIDUAL_TARGET_NUM_STEPS:-10}"
 residual_target_batch_size="${OPENPI_RESIDUAL_TARGET_BATCH_SIZE:-}"
 gpu_ids="${OPENPI_CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-local_data_root="${OPENPI_LOCAL_LEROBOT_DATA_ROOT:-/home/wendi/.cache/huggingface/lerobot/flexiv/towel_v13_100_offline_local_residual}"
-online_repo_id="${OPENPI_ONLINE_REPO_ID:-flexiv/towelv13_100_residual_offline}"
+local_data_root="${OPENPI_LOCAL_LEROBOT_DATA_ROOT:-/home/wendi/.cache/huggingface/lerobot/flexiv/hanoi_v1_100_online_residual_local}"
+online_repo_id="${OPENPI_ONLINE_REPO_ID:-flexiv/hanoi_v1_100_residual_online}"
 datacloud_endpoint="${OPENPI_DATACLOUD_ENDPOINT:-}"
 identifier="${OPENPI_IDENTIFIER:-}"
 robot_type="${OPENPI_ROBOT_TYPE:-single_iphone_flexiv}"
 fps="${OPENPI_FPS:-10}"
-task_description="${OPENPI_TASK_DESCRIPTION:-Fold the towel twice into a triangle.}"
+task_description="${OPENPI_TASK_DESCRIPTION:-Solve the Tower of Hanoi by moving the rings onto the target peg.}"
 
 if [[ "${OPENPI_RESUME:-0}" == "1" ]]; then
     run_mode_args=(--resume)
@@ -104,7 +104,7 @@ fi
 
 CUDA_VISIBLE_DEVICES="${gpu_ids}" \
 "${python_bin}" "${repo_root}/scripts/train_online_dagger.py" \
-    --config-name pi05_iPhoneSingle_towelv13_100_residual \
+    --config-name pi05_iPhoneSingle_hanoi_v1_100_residual \
     --exp-name "${exp_name}" \
     "${init_args[@]}" \
     "${run_mode_args[@]}" \
